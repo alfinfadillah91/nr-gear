@@ -1,7 +1,8 @@
-const CACHE_NAME = "nr-gear-shell-v2";
+const CACHE_NAME = "nr-gear-shell-v3";
 const SHELL_ASSETS = [
   "/",
   "/manifest.json",
+  "/apple-touch-icon.png",
   "/icons/icon-192.png",
   "/icons/icon-512.png",
   "/icons/apple-touch-icon.png",
