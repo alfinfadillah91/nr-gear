@@ -4,6 +4,7 @@ import React, { useMemo, useState } from "react";
 import {
   Calendar,
   Clock,
+  FolderPlus,
   Info,
   MapPin,
   Plus,
@@ -27,7 +28,7 @@ import {
   ConditionBadge,
   EquipmentStatusBadge,
 } from "@/components/StatusBadges";
-import { LoanRequestSheet } from "@/components/LoanRequestSheet";
+import { CreateProjectSheet } from "@/components/CreateProjectSheet";
 import { EquipmentDetailSheet } from "@/components/EquipmentDetailSheet";
 import { EquipmentFormSheet } from "@/components/AddEquipmentSheet";
 import { formatDate } from "@/lib/format";
@@ -44,10 +45,18 @@ export default function CatalogPage() {
   >("All");
   const [visibleCount, setVisibleCount] = useState(24);
 
-  const [borrowTarget, setBorrowTarget] = useState<EquipmentItem | null>(null);
+  const [projectSheetOpen, setProjectSheetOpen] = useState(false);
+  const [preselectedItem, setPreselectedItem] = useState<EquipmentItem | null>(
+    null
+  );
   const [detailTargetId, setDetailTargetId] = useState<string | null>(null);
   const [formOpen, setFormOpen] = useState(false);
   const [editTarget, setEditTarget] = useState<EquipmentItem | null>(null);
+
+  const openCreateProject = (item: EquipmentItem | null = null) => {
+    setPreselectedItem(item);
+    setProjectSheetOpen(true);
+  };
 
   const detailTarget = useMemo(
     () => equipment.find((e) => e.id === detailTargetId) ?? null,
@@ -57,7 +66,7 @@ export default function CatalogPage() {
   const activeLoanByEquipment = useMemo(() => {
     const map = new Map<string, (typeof loans)[number]>();
     for (const loan of loans) {
-      if (loan.status === "Approved") {
+      if (loan.status === "Approved" || loan.status === "Return Requested") {
         map.set(loan.equipment_id, loan);
       }
     }
@@ -127,24 +136,56 @@ export default function CatalogPage() {
             Equipment Catalog
           </h1>
           <p className="mt-1 text-sm text-stone-500">
-            Check real-time availability and see who is currently using each item.
+            Create a project with your dates to pick multiple available gear items at once.
           </p>
         </div>
 
-        {isAdmin && (
+        <div className="flex flex-wrap items-center gap-2">
           <button
-            id="open-add-equipment-btn"
+            id="open-create-project-btn"
             type="button"
-            onClick={() => {
-              setEditTarget(null);
-              setFormOpen(true);
-            }}
+            onClick={() => openCreateProject(null)}
             className="inline-flex items-center gap-1.5 rounded-xl bg-[#0c1939] px-4 py-2.5 text-xs font-semibold text-white shadow-xs transition hover:bg-[#142654] active:scale-[0.98] sm:text-sm"
           >
-            <Plus className="h-4 w-4" />
-            Add Equipment
+            <FolderPlus className="h-4 w-4" />
+            Create Project
           </button>
-        )}
+
+          {isAdmin && (
+            <button
+              id="open-add-equipment-btn"
+              type="button"
+              onClick={() => {
+                setEditTarget(null);
+                setFormOpen(true);
+              }}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-stone-200 bg-white px-3.5 py-2.5 text-xs font-semibold text-stone-800 shadow-2xs transition hover:bg-stone-50 active:scale-[0.98] sm:text-sm"
+            >
+              <Plus className="h-4 w-4" />
+              Add Equipment
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Project-First Quick Start Banner */}
+      <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#0c1939]/15 bg-[#0c1939]/[0.04] px-4 py-3.5">
+        <div className="min-w-0 flex-1">
+          <div className="text-xs font-bold text-[#0c1939] sm:text-sm">
+            1. Create Project &amp; Dates → 2. Pick Available Equipment → 3. Submit
+          </div>
+          <p className="mt-0.5 text-xs text-stone-600">
+            Items already booked on your project dates are automatically disabled to prevent double-booking.
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={() => openCreateProject(null)}
+          className="inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-[#0c1939] px-4 py-2 text-xs font-semibold text-white transition hover:bg-[#142654] active:scale-95"
+        >
+          <FolderPlus className="h-3.5 w-3.5" />
+          New Project
+        </button>
       </div>
 
       {/* Quick Availability Strip (Clickable to Filter) */}
@@ -414,15 +455,17 @@ export default function CatalogPage() {
                     )}
 
                     <div className="mt-auto flex items-center gap-2 pt-4">
-                      {item.status === "Available" ? (
+                      {item.status !== "Maintenance" ? (
                         <>
                           <button
                             id={`borrow-btn-${item.id}`}
                             type="button"
-                            onClick={() => setBorrowTarget(item)}
+                            onClick={() => openCreateProject(item)}
                             className="flex-1 rounded-xl bg-[#0c1939] px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-[#142654] active:scale-[0.98]"
                           >
-                            Request Gear
+                            {item.status === "Available"
+                              ? "Add to Project"
+                              : "Book Other Dates"}
                           </button>
                           <button
                             type="button"
@@ -464,14 +507,18 @@ export default function CatalogPage() {
         </>
       )}
 
-      <LoanRequestSheet
-        item={borrowTarget}
-        onClose={() => setBorrowTarget(null)}
+      <CreateProjectSheet
+        open={projectSheetOpen}
+        preselectedItem={preselectedItem}
+        onClose={() => {
+          setProjectSheetOpen(false);
+          setPreselectedItem(null);
+        }}
       />
       <EquipmentDetailSheet
         item={detailTarget}
         onClose={() => setDetailTargetId(null)}
-        onBorrow={(item) => setBorrowTarget(item)}
+        onBorrow={(item) => openCreateProject(item)}
         onEdit={(item) => {
           setEditTarget(item);
           setFormOpen(true);

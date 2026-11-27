@@ -90,6 +90,11 @@ function ReturnConfirmForm({
             className="h-14 w-16 shrink-0 rounded-xl border border-stone-200/70 object-cover"
           />
           <div className="min-w-0 flex-1">
+            {loan.project_title && (
+              <div className="truncate text-[11px] font-bold text-[#0c1939]">
+                Project: {loan.project_title}
+              </div>
+            )}
             <div className="truncate text-sm font-bold text-stone-900">
               {loan.equipment_name}
             </div>
@@ -105,6 +110,13 @@ function ReturnConfirmForm({
             </div>
           </div>
         </div>
+
+        {loan.return_request_notes && (
+          <div className="mt-3 rounded-xl border border-sky-200 bg-sky-50 px-3 py-2 text-xs text-sky-900">
+            <span className="font-semibold">User Return Note:</span>{" "}
+            {loan.return_request_notes}
+          </div>
+        )}
 
         <form onSubmit={handleSubmit} className="mt-4 space-y-4">
           <div>

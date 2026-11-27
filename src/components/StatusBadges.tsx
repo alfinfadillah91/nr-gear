@@ -66,22 +66,31 @@ export function ConditionBadge({
 }
 
 export function LoanStatusBadge({ status }: { status: LoanStatus }) {
-  const map: Record<LoanStatus, { cls: string; dot: string }> = {
+  const map: Record<LoanStatus, { cls: string; dot: string; label: string }> = {
     "Pending Approval": {
       cls: "border-amber-200 bg-amber-50 text-amber-800",
       dot: "bg-amber-500",
+      label: "Pending Approval",
     },
     Approved: {
       cls: "border-[#0c1939]/25 bg-[#0c1939]/10 text-[#0c1939]",
       dot: "bg-[#0c1939]",
+      label: "Approved · In Use",
+    },
+    "Return Requested": {
+      cls: "border-sky-200 bg-sky-50 text-sky-800",
+      dot: "bg-sky-500",
+      label: "Return Pending Check",
     },
     Rejected: {
       cls: "border-rose-200 bg-rose-50 text-rose-700",
       dot: "bg-rose-500",
+      label: "Rejected",
     },
     Returned: {
       cls: "border-emerald-200 bg-emerald-50 text-emerald-700",
       dot: "bg-emerald-500",
+      label: "Returned",
     },
   };
 
@@ -92,7 +101,7 @@ export function LoanStatusBadge({ status }: { status: LoanStatus }) {
       className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-xs font-semibold ${entry.cls}`}
     >
       <span className={`h-1.5 w-1.5 rounded-full ${entry.dot}`} />
-      {status}
+      {entry.label}
     </span>
   );
 }

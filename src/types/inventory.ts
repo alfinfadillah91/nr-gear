@@ -18,6 +18,7 @@ export type EquipmentStatus = "Available" | "In Use" | "Maintenance";
 export type LoanStatus =
   | "Pending Approval"
   | "Approved"
+  | "Return Requested"
   | "Rejected"
   | "Returned";
 
@@ -77,8 +78,23 @@ export interface EquipmentItem {
   updated_at: string;
 }
 
+export interface ProjectRecord {
+  id: string;
+  title: string;
+  description: string;
+  user_id: string;
+  used_by_name: string;
+  requested_by_name: string;
+  requester_department: string;
+  start_date: string; // YYYY-MM-DD
+  end_date: string; // YYYY-MM-DD
+  created_at: string;
+}
+
 export interface LoanRecord {
   id: string;
+  project_id: string | null;
+  project_title: string;
   equipment_id: string;
   equipment_name: string;
   equipment_asset_number: string;
@@ -97,10 +113,21 @@ export interface LoanRecord {
   reviewed_by_name: string | null;
   reviewed_at: string | null;
   rejection_reason: string | null;
+  return_requested_at: string | null;
+  return_request_notes: string | null;
   returned_at: string | null;
   return_condition: EquipmentCondition | null;
   return_notes: string | null;
   created_at: string;
+}
+
+export interface CreateProjectInput {
+  title: string;
+  description: string;
+  used_by_name: string;
+  start_date: string;
+  end_date: string;
+  equipment_ids: string[];
 }
 
 export interface CreateLoanInput {
@@ -109,6 +136,7 @@ export interface CreateLoanInput {
   start_date: string;
   end_date: string;
   project_notes: string;
+  project_title?: string;
 }
 
 export interface ConfirmReturnInput {

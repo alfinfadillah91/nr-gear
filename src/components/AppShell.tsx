@@ -51,7 +51,10 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   }, [loading, user, router]);
 
   const pendingCount = useMemo(
-    () => loans.filter((l) => l.status === "Pending Approval").length,
+    () =>
+      loans.filter(
+        (l) => l.status === "Pending Approval" || l.status === "Return Requested"
+      ).length,
     [loans]
   );
 
@@ -60,7 +63,9 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       loans.filter(
         (l) =>
           l.user_id === user?.id &&
-          (l.status === "Pending Approval" || l.status === "Approved")
+          (l.status === "Pending Approval" ||
+            l.status === "Approved" ||
+            l.status === "Return Requested")
       ).length,
     [loans, user?.id]
   );
@@ -105,8 +110,8 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       : []),
     {
       href: "/pemakaian",
-      label: "My Requests",
-      mobileLabel: "Requests",
+      label: "My Projects",
+      mobileLabel: "Projects",
       icon: PackageCheck,
       badge: myActiveCount,
       desktopOnly: isAdmin,

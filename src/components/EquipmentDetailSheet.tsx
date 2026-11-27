@@ -277,7 +277,7 @@ export function EquipmentDetailSheet({
 
         {/* Sticky Bottom CTA */}
         <div className="border-t border-stone-100 bg-white px-5 py-3.5 safe-bottom">
-          {item.status === "Available" ? (
+          {item.status !== "Maintenance" ? (
             <button
               type="button"
               onClick={() => {
@@ -286,7 +286,9 @@ export function EquipmentDetailSheet({
               }}
               className="w-full rounded-xl bg-[#0c1939] py-3 text-sm font-semibold text-white transition hover:bg-[#142654] active:scale-[0.99]"
             >
-              Request Equipment
+              {item.status === "Available"
+                ? "Add to Project Request"
+                : "Create Project for Other Dates"}
             </button>
           ) : (
             <button

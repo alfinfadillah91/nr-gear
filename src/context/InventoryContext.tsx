@@ -12,10 +12,12 @@ import type {
   ConfirmReturnInput,
   CreateEquipmentInput,
   CreateLoanInput,
+  CreateProjectInput,
   EquipmentCondition,
   EquipmentItem,
   EquipmentStatus,
   LoanRecord,
+  ProjectRecord,
   UpdateEquipmentInput,
   UserProfile,
 } from "@/types/inventory";
@@ -23,6 +25,11 @@ import { CATEGORY_DEFAULT_IMAGES } from "@/types/inventory";
 import { isSupabaseConfigured } from "@/lib/supabase/config";
 import { createSupabaseBrowserClient } from "@/lib/supabase/client";
 import { compressImageToDataUrl } from "@/lib/image-compress";
+import {
+  checkEquipmentAvailabilityForDates,
+  dateRangesOverlap,
+} from "@/lib/availability";
+import { getTodayInputValue } from "@/lib/format";
 import {
   ALLOWED_EMAIL_DOMAIN,
   buildInitialDemoEquipment,
@@ -53,6 +60,7 @@ interface InventoryContextValue {
   loading: boolean;
   user: UserProfile | null;
   equipment: EquipmentItem[];
+  projects: ProjectRecord[];
   loans: LoanRecord[];
   toasts: ToastMessage[];
   dismissToast: (id: string) => void;
@@ -66,9 +74,20 @@ interface InventoryContextValue {
   switchDemoAccount: (email: string) => void;
   resetDemoData: () => void;
   refreshData: () => Promise<void>;
+  submitProject: (input: CreateProjectInput) => Promise<ActionResult>;
   requestLoan: (input: CreateLoanInput) => Promise<ActionResult>;
   approveLoan: (loanId: string) => Promise<ActionResult>;
   rejectLoan: (loanId: string, reason?: string) => Promise<ActionResult>;
+  approveProjectAll: (projectId: string) => Promise<ActionResult>;
+  rejectProjectAll: (
+    projectId: string,
+    reason?: string
+  ) => Promise<ActionResult>;
+  requestReturn: (loanId: string, notes?: string) => Promise<ActionResult>;
+  requestProjectReturn: (
+    projectId: string,
+    notes?: string
+  ) => Promise<ActionResult>;
   confirmReturn: (input: ConfirmReturnInput) => Promise<ActionResult>;
   uploadEquipmentImage: (file: File) => Promise<UploadResult>;
   addEquipment: (input: CreateEquipmentInput) => Promise<ActionResult>;
@@ -91,7 +110,8 @@ interface InventoryContextValue {
 const STORAGE_KEYS = {
   user: "nr_gear_demo_user_v5",
   equipment: "nr_gear_demo_equipment_v4",
-  loans: "nr_gear_demo_loans_v4",
+  projects: "nr_gear_demo_projects_v1",
+  loans: "nr_gear_demo_loans_v5",
   passwords: "nr_gear_demo_passwords_v1",
 };
 
@@ -99,6 +119,8 @@ const InventoryContext = createContext<InventoryContextValue | null>(null);
 
 interface SupabaseLoanRow {
   id: string;
+  project_id?: string | null;
+  project_title?: string | null;
   equipment_id: string;
   user_id: string;
   used_by_name: string;
@@ -112,6 +134,8 @@ interface SupabaseLoanRow {
   reviewed_by_name: string | null;
   reviewed_at: string | null;
   rejection_reason: string | null;
+  return_requested_at?: string | null;
+  return_request_notes?: string | null;
   returned_at: string | null;
   return_condition: LoanRecord["return_condition"];
   return_notes: string | null;
@@ -125,6 +149,40 @@ interface SupabaseLoanRow {
   } | null;
 }
 
+function syncDemoEquipmentWithLoans(
+  eqList: EquipmentItem[],
+  loanList: LoanRecord[]
+): EquipmentItem[] {
+  const today = getTodayInputValue();
+  const now = new Date().toISOString();
+
+  return eqList.map((eq) => {
+    if (eq.status === "Maintenance") return eq;
+    const activeLoan = loanList.find(
+      (l) =>
+        l.equipment_id === eq.id &&
+        (l.status === "Approved" || l.status === "Return Requested") &&
+        l.start_date <= today
+    );
+    if (activeLoan) {
+      return {
+        ...eq,
+        status: "In Use" as const,
+        current_user_id: activeLoan.user_id,
+        current_user_name: activeLoan.used_by_name,
+        updated_at: now,
+      };
+    }
+    return {
+      ...eq,
+      status: "Available" as const,
+      current_user_id: null,
+      current_user_name: null,
+      updated_at: now,
+    };
+  });
+}
+
 export function InventoryProvider({ children }: { children: React.ReactNode }) {
   const supabaseEnabled = isSupabaseConfigured();
   const mode: "supabase" | "demo" = supabaseEnabled ? "supabase" : "demo";
@@ -132,6 +190,7 @@ export function InventoryProvider({ children }: { children: React.ReactNode }) {
   const [loading, setLoading] = useState(true);
   const [user, setUser] = useState<UserProfile | null>(null);
   const [equipment, setEquipment] = useState<EquipmentItem[]>([]);
+  const [projects, setProjects] = useState<ProjectRecord[]>([]);
   const [loans, setLoans] = useState<LoanRecord[]>([]);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
 
@@ -161,6 +220,17 @@ export function InventoryProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
+  const persistDemoProjects = useCallback((next: ProjectRecord[]) => {
+    setProjects(next);
+    if (typeof window !== "undefined") {
+      try {
+        window.localStorage.setItem(STORAGE_KEYS.projects, JSON.stringify(next));
+      } catch {
+        // Ignore quota exceeded
+      }
+    }
+  }, []);
+
   const persistDemoLoans = useCallback((next: LoanRecord[]) => {
     setLoans(next);
     if (typeof window !== "undefined") {
@@ -176,19 +246,24 @@ export function InventoryProvider({ children }: { children: React.ReactNode }) {
     if (!supabaseEnabled) return;
     const supabase = createSupabaseBrowserClient();
 
-    const [{ data: eqRows }, { data: loanRows }] = await Promise.all([
-      supabase
-        .from("equipment")
-        .select("*")
-        .order("category", { ascending: true })
-        .order("name", { ascending: true }),
-      supabase
-        .from("loans")
-        .select(
-          "*, equipment:equipment_id (name, asset_number, serial_number, category, image_url)"
-        )
-        .order("created_at", { ascending: false }),
-    ]);
+    const [{ data: eqRows }, { data: projectRows }, { data: loanRows }] =
+      await Promise.all([
+        supabase
+          .from("equipment")
+          .select("*")
+          .order("category", { ascending: true })
+          .order("name", { ascending: true }),
+        supabase
+          .from("projects")
+          .select("*")
+          .order("created_at", { ascending: false }),
+        supabase
+          .from("loans")
+          .select(
+            "*, equipment:equipment_id (name, asset_number, serial_number, category, image_url)"
+          )
+          .order("created_at", { ascending: false }),
+      ]);
 
     if (eqRows) {
       setEquipment(
@@ -205,10 +280,16 @@ export function InventoryProvider({ children }: { children: React.ReactNode }) {
       );
     }
 
+    if (projectRows) {
+      setProjects(projectRows as ProjectRecord[]);
+    }
+
     if (loanRows) {
       setLoans(
         (loanRows as SupabaseLoanRow[]).map((row) => ({
           id: row.id,
+          project_id: row.project_id ?? null,
+          project_title: row.project_title ?? "",
           equipment_id: row.equipment_id,
           equipment_name: row.equipment?.name ?? "Equipment",
           equipment_asset_number: row.equipment?.asset_number ?? "",
@@ -229,6 +310,8 @@ export function InventoryProvider({ children }: { children: React.ReactNode }) {
           reviewed_by_name: row.reviewed_by_name,
           reviewed_at: row.reviewed_at,
           rejection_reason: row.rejection_reason,
+          return_requested_at: row.return_requested_at ?? null,
+          return_request_notes: row.return_request_notes ?? null,
           returned_at: row.returned_at,
           return_condition: row.return_condition,
           return_notes: row.return_notes,
@@ -246,11 +329,17 @@ export function InventoryProvider({ children }: { children: React.ReactNode }) {
         try {
           const savedUser = window.localStorage.getItem(STORAGE_KEYS.user);
           const savedEq = window.localStorage.getItem(STORAGE_KEYS.equipment);
+          const savedProjects = window.localStorage.getItem(
+            STORAGE_KEYS.projects
+          );
           const savedLoans = window.localStorage.getItem(STORAGE_KEYS.loans);
 
           const initialEq = savedEq
             ? (JSON.parse(savedEq) as EquipmentItem[])
             : buildInitialDemoEquipment();
+          const initialProjects = savedProjects
+            ? (JSON.parse(savedProjects) as ProjectRecord[])
+            : [];
           const initialLoans = savedLoans
             ? (JSON.parse(savedLoans) as LoanRecord[])
             : buildInitialDemoLoans();
@@ -259,6 +348,12 @@ export function InventoryProvider({ children }: { children: React.ReactNode }) {
             window.localStorage.setItem(
               STORAGE_KEYS.equipment,
               JSON.stringify(initialEq)
+            );
+          }
+          if (!savedProjects) {
+            window.localStorage.setItem(
+              STORAGE_KEYS.projects,
+              JSON.stringify(initialProjects)
             );
           }
           if (!savedLoans) {
@@ -270,6 +365,7 @@ export function InventoryProvider({ children }: { children: React.ReactNode }) {
 
           if (active) {
             setEquipment(initialEq);
+            setProjects(initialProjects);
             setLoans(initialLoans);
             if (savedUser) {
               setUser(JSON.parse(savedUser) as UserProfile);
@@ -278,6 +374,7 @@ export function InventoryProvider({ children }: { children: React.ReactNode }) {
         } catch {
           if (active) {
             setEquipment(buildInitialDemoEquipment());
+            setProjects([]);
             setLoans(buildInitialDemoLoans());
           }
         } finally {
@@ -324,6 +421,13 @@ export function InventoryProvider({ children }: { children: React.ReactNode }) {
         .on(
           "postgres_changes",
           { event: "*", schema: "public", table: "equipment" },
+          () => {
+            fetchSupabaseData();
+          }
+        )
+        .on(
+          "postgres_changes",
+          { event: "*", schema: "public", table: "projects" },
           () => {
             fetchSupabaseData();
           }
@@ -549,14 +653,27 @@ export function InventoryProvider({ children }: { children: React.ReactNode }) {
     const eq = buildInitialDemoEquipment();
     const ln = buildInitialDemoLoans();
     persistDemoEquipment(eq);
+    persistDemoProjects([]);
     persistDemoLoans(ln);
     window.localStorage.removeItem(STORAGE_KEYS.passwords);
     pushToast("info", "Demo data reset to initial state.");
-  }, [supabaseEnabled, persistDemoEquipment, persistDemoLoans, pushToast]);
+  }, [
+    supabaseEnabled,
+    persistDemoEquipment,
+    persistDemoProjects,
+    persistDemoLoans,
+    pushToast,
+  ]);
 
-  const requestLoan = useCallback(
-    async (input: CreateLoanInput): Promise<ActionResult> => {
+  const submitProject = useCallback(
+    async (input: CreateProjectInput): Promise<ActionResult> => {
       if (!user) return { ok: false, error: "Authentication required." };
+      if (!input.title.trim()) {
+        return { ok: false, error: "Project name is required." };
+      }
+      if (!input.description.trim()) {
+        return { ok: false, error: "Project description is required." };
+      }
       if (!input.used_by_name.trim()) {
         return {
           ok: false,
@@ -572,27 +689,58 @@ export function InventoryProvider({ children }: { children: React.ReactNode }) {
           error: "Return date cannot be earlier than start date.",
         };
       }
-      if (!input.project_notes.trim()) {
+      const uniqueIds = Array.from(new Set(input.equipment_ids));
+      if (uniqueIds.length === 0) {
         return {
           ok: false,
-          error: "Project / purpose notes are required.",
+          error: "Select at least 1 equipment item for this project.",
         };
       }
 
-      const target = equipment.find((e) => e.id === input.equipment_id);
-      if (!target) {
-        return { ok: false, error: "Equipment not found." };
+      const selectedItems: EquipmentItem[] = [];
+      for (const eqId of uniqueIds) {
+        const target = equipment.find((e) => e.id === eqId);
+        if (!target) {
+          return { ok: false, error: "One of the selected items was not found." };
+        }
+        const avail = checkEquipmentAvailabilityForDates(
+          target,
+          loans,
+          input.start_date,
+          input.end_date
+        );
+        if (!avail.available) {
+          return {
+            ok: false,
+            error: `${target.name} is unavailable for these dates (${avail.reason}).`,
+          };
+        }
+        selectedItems.push(target);
       }
-      if (target.status !== "Available") {
-        return {
-          ok: false,
-          error: `This item is currently ${target.status} and cannot be requested.`,
-        };
-      }
+
+      const cleanTitle = input.title.trim();
+      const cleanDesc = input.description.trim();
+      const cleanUsedBy = input.used_by_name.trim();
 
       if (!supabaseEnabled) {
-        const newLoan: LoanRecord = {
-          id: `loan-${Date.now()}`,
+        const now = new Date().toISOString();
+        const projectId = `proj-${Date.now()}`;
+        const newProject: ProjectRecord = {
+          id: projectId,
+          title: cleanTitle,
+          description: cleanDesc,
+          user_id: user.id,
+          used_by_name: cleanUsedBy,
+          requested_by_name: user.full_name,
+          requester_department: user.department,
+          start_date: input.start_date,
+          end_date: input.end_date,
+          created_at: now,
+        };
+        const newLoans: LoanRecord[] = selectedItems.map((target, idx) => ({
+          id: `loan-${Date.now()}-${idx}`,
+          project_id: projectId,
+          project_title: cleanTitle,
           equipment_id: target.id,
           equipment_name: target.name,
           equipment_asset_number: target.asset_number,
@@ -600,63 +748,112 @@ export function InventoryProvider({ children }: { children: React.ReactNode }) {
           equipment_category: target.category,
           equipment_image: target.image_url,
           user_id: user.id,
-          used_by_name: input.used_by_name.trim(),
+          used_by_name: cleanUsedBy,
           requested_by_name: user.full_name,
           requester_department: user.department,
           start_date: input.start_date,
           end_date: input.end_date,
-          project_notes: input.project_notes.trim(),
+          project_notes: cleanDesc,
           status: "Pending Approval",
           reviewed_by: null,
           reviewed_by_name: null,
           reviewed_at: null,
           rejection_reason: null,
+          return_requested_at: null,
+          return_request_notes: null,
           returned_at: null,
           return_condition: null,
           return_notes: null,
-          created_at: new Date().toISOString(),
-        };
-        persistDemoLoans([newLoan, ...loans]);
+          created_at: now,
+        }));
+        persistDemoProjects([newProject, ...projects]);
+        persistDemoLoans([...newLoans, ...loans]);
         pushToast(
           "success",
-          `Request for ${target.name} (Used by ${newLoan.used_by_name}) submitted.`
+          `Project "${cleanTitle}" (${selectedItems.length} items) submitted for approval.`
         );
         return { ok: true };
       }
 
       const supabase = createSupabaseBrowserClient();
-      const { error } = await supabase.from("loans").insert({
-        equipment_id: input.equipment_id,
+      const { data: createdProject, error: projError } = await supabase
+        .from("projects")
+        .insert({
+          title: cleanTitle,
+          description: cleanDesc,
+          user_id: user.id,
+          used_by_name: cleanUsedBy,
+          requested_by_name: user.full_name,
+          requester_department: user.department,
+          start_date: input.start_date,
+          end_date: input.end_date,
+        })
+        .select("id")
+        .single();
+
+      if (projError || !createdProject) {
+        return {
+          ok: false,
+          error:
+            projError?.message ||
+            "Failed to create project. Make sure migration_v2_projects.sql has been run in Supabase.",
+        };
+      }
+
+      const loanInserts = selectedItems.map((target) => ({
+        project_id: createdProject.id,
+        project_title: cleanTitle,
+        equipment_id: target.id,
         user_id: user.id,
-        used_by_name: input.used_by_name.trim(),
+        used_by_name: cleanUsedBy,
         requested_by_name: user.full_name,
         requester_department: user.department,
         start_date: input.start_date,
         end_date: input.end_date,
-        project_notes: input.project_notes.trim(),
+        project_notes: cleanDesc,
         status: "Pending Approval",
-      });
+      }));
 
-      if (error) {
-        return { ok: false, error: error.message };
+      const { error: loansError } = await supabase
+        .from("loans")
+        .insert(loanInserts);
+
+      if (loansError) {
+        return { ok: false, error: loansError.message };
       }
 
       await fetchSupabaseData();
       pushToast(
         "success",
-        `Request for ${target.name} submitted (Pending Approval).`
+        `Project "${cleanTitle}" (${selectedItems.length} items) submitted for approval.`
       );
       return { ok: true };
     },
     [
       user,
       equipment,
+      projects,
       loans,
       supabaseEnabled,
+      persistDemoProjects,
       persistDemoLoans,
       fetchSupabaseData,
       pushToast,
     ]
+  );
+
+  const requestLoan = useCallback(
+    async (input: CreateLoanInput): Promise<ActionResult> => {
+      return submitProject({
+        title: input.project_title?.trim() || "Equipment Request",
+        description: input.project_notes,
+        used_by_name: input.used_by_name,
+        start_date: input.start_date,
+        end_date: input.end_date,
+        equipment_ids: [input.equipment_id],
+      });
+    },
+    [submitProject]
   );
 
   const approveLoan = useCallback(
@@ -669,10 +866,29 @@ export function InventoryProvider({ children }: { children: React.ReactNode }) {
         const loan = loans.find((l) => l.id === loanId);
         if (!loan) return { ok: false, error: "Request not found." };
         const equip = equipment.find((e) => e.id === loan.equipment_id);
-        if (!equip || equip.status !== "Available") {
+        if (!equip || equip.status === "Maintenance") {
           return {
             ok: false,
-            error: "Equipment is no longer available to approve.",
+            error: "Equipment is under Maintenance and cannot be approved.",
+          };
+        }
+
+        const conflict = loans.find(
+          (l) =>
+            l.id !== loan.id &&
+            l.equipment_id === loan.equipment_id &&
+            (l.status === "Approved" || l.status === "Return Requested") &&
+            dateRangesOverlap(
+              loan.start_date,
+              loan.end_date,
+              l.start_date,
+              l.end_date
+            )
+        );
+        if (conflict) {
+          return {
+            ok: false,
+            error: `Date conflict: already booked by ${conflict.used_by_name} (${conflict.start_date} – ${conflict.end_date}).`,
           };
         }
 
@@ -688,23 +904,10 @@ export function InventoryProvider({ children }: { children: React.ReactNode }) {
               }
             : l
         );
-        const nextEq = equipment.map((e) =>
-          e.id === loan.equipment_id
-            ? {
-                ...e,
-                status: "In Use" as const,
-                current_user_id: loan.user_id,
-                current_user_name: loan.used_by_name,
-                updated_at: now,
-              }
-            : e
-        );
+        const nextEq = syncDemoEquipmentWithLoans(equipment, nextLoans);
         persistDemoLoans(nextLoans);
         persistDemoEquipment(nextEq);
-        pushToast(
-          "success",
-          `Approved! ${equip.name} is now In Use by ${loan.used_by_name}.`
-        );
+        pushToast("success", `Approved: ${equip.name} for ${loan.used_by_name}.`);
         return { ok: true };
       }
 
@@ -714,7 +917,7 @@ export function InventoryProvider({ children }: { children: React.ReactNode }) {
       });
       if (error) return { ok: false, error: error.message };
       await fetchSupabaseData();
-      pushToast("success", "Request approved and equipment status updated.");
+      pushToast("success", "Item approved.");
       return { ok: true };
     },
     [
@@ -751,7 +954,7 @@ export function InventoryProvider({ children }: { children: React.ReactNode }) {
             : l
         );
         persistDemoLoans(nextLoans);
-        pushToast("info", "Equipment request rejected.");
+        pushToast("info", "Item request rejected.");
         return { ok: true };
       }
 
@@ -762,7 +965,225 @@ export function InventoryProvider({ children }: { children: React.ReactNode }) {
       });
       if (error) return { ok: false, error: error.message };
       await fetchSupabaseData();
-      pushToast("info", "Equipment request rejected.");
+      pushToast("info", "Item request rejected.");
+      return { ok: true };
+    },
+    [user, loans, supabaseEnabled, persistDemoLoans, fetchSupabaseData, pushToast]
+  );
+
+  const approveProjectAll = useCallback(
+    async (projectId: string): Promise<ActionResult> => {
+      if (!user || user.role !== "admin") {
+        return { ok: false, error: "Access denied: Admin only." };
+      }
+
+      if (!supabaseEnabled) {
+        const pendingItems = loans.filter(
+          (l) => l.project_id === projectId && l.status === "Pending Approval"
+        );
+        if (pendingItems.length === 0) {
+          return { ok: false, error: "No pending items left in this project." };
+        }
+        for (const item of pendingItems) {
+          const equip = equipment.find((e) => e.id === item.equipment_id);
+          if (!equip || equip.status === "Maintenance") {
+            return {
+              ok: false,
+              error: `${item.equipment_name} is in Maintenance and cannot be approved.`,
+            };
+          }
+          const conflict = loans.find(
+            (l) =>
+              l.id !== item.id &&
+              l.equipment_id === item.equipment_id &&
+              (l.status === "Approved" || l.status === "Return Requested") &&
+              dateRangesOverlap(
+                item.start_date,
+                item.end_date,
+                l.start_date,
+                l.end_date
+              )
+          );
+          if (conflict) {
+            return {
+              ok: false,
+              error: `Conflict on ${item.equipment_name}: already booked by ${conflict.used_by_name}.`,
+            };
+          }
+        }
+
+        const now = new Date().toISOString();
+        const nextLoans = loans.map((l) =>
+          l.project_id === projectId && l.status === "Pending Approval"
+            ? {
+                ...l,
+                status: "Approved" as const,
+                reviewed_by: user.id,
+                reviewed_by_name: user.full_name,
+                reviewed_at: now,
+              }
+            : l
+        );
+        const nextEq = syncDemoEquipmentWithLoans(equipment, nextLoans);
+        persistDemoLoans(nextLoans);
+        persistDemoEquipment(nextEq);
+        pushToast(
+          "success",
+          `Approved all ${pendingItems.length} pending items in project.`
+        );
+        return { ok: true };
+      }
+
+      const supabase = createSupabaseBrowserClient();
+      const { error } = await supabase.rpc("approve_project_all", {
+        p_project_id: projectId,
+      });
+      if (error) return { ok: false, error: error.message };
+      await fetchSupabaseData();
+      pushToast("success", "All pending items in project approved.");
+      return { ok: true };
+    },
+    [
+      user,
+      loans,
+      equipment,
+      supabaseEnabled,
+      persistDemoLoans,
+      persistDemoEquipment,
+      fetchSupabaseData,
+      pushToast,
+    ]
+  );
+
+  const rejectProjectAll = useCallback(
+    async (projectId: string, reason?: string): Promise<ActionResult> => {
+      if (!user || user.role !== "admin") {
+        return { ok: false, error: "Access denied: Admin only." };
+      }
+
+      if (!supabaseEnabled) {
+        const now = new Date().toISOString();
+        const nextLoans = loans.map((l) =>
+          l.project_id === projectId && l.status === "Pending Approval"
+            ? {
+                ...l,
+                status: "Rejected" as const,
+                reviewed_by: user.id,
+                reviewed_by_name: user.full_name,
+                reviewed_at: now,
+                rejection_reason:
+                  reason?.trim() || "Project request rejected by admin.",
+              }
+            : l
+        );
+        persistDemoLoans(nextLoans);
+        pushToast("info", "All pending items in project rejected.");
+        return { ok: true };
+      }
+
+      const supabase = createSupabaseBrowserClient();
+      const { error } = await supabase.rpc("reject_project_all", {
+        p_project_id: projectId,
+        p_reason: reason?.trim() || null,
+      });
+      if (error) return { ok: false, error: error.message };
+      await fetchSupabaseData();
+      pushToast("info", "All pending items in project rejected.");
+      return { ok: true };
+    },
+    [user, loans, supabaseEnabled, persistDemoLoans, fetchSupabaseData, pushToast]
+  );
+
+  const requestReturn = useCallback(
+    async (loanId: string, notes?: string): Promise<ActionResult> => {
+      if (!user) return { ok: false, error: "Authentication required." };
+
+      if (!supabaseEnabled) {
+        const loan = loans.find((l) => l.id === loanId);
+        if (!loan || loan.status !== "Approved") {
+          return { ok: false, error: "Active approved item not found." };
+        }
+        if (loan.user_id !== user.id && user.role !== "admin") {
+          return { ok: false, error: "You can only return your own items." };
+        }
+        const now = new Date().toISOString();
+        const nextLoans = loans.map((l) =>
+          l.id === loanId
+            ? {
+                ...l,
+                status: "Return Requested" as const,
+                return_requested_at: now,
+                return_request_notes: notes?.trim() || null,
+              }
+            : l
+        );
+        persistDemoLoans(nextLoans);
+        pushToast(
+          "success",
+          `Return submitted for ${loan.equipment_name}. Waiting for Admin inspection.`
+        );
+        return { ok: true };
+      }
+
+      const supabase = createSupabaseBrowserClient();
+      const { error } = await supabase.rpc("request_return", {
+        p_loan_id: loanId,
+        p_notes: notes?.trim() || null,
+      });
+      if (error) return { ok: false, error: error.message };
+      await fetchSupabaseData();
+      pushToast("success", "Return submitted! Waiting for Admin inspection.");
+      return { ok: true };
+    },
+    [user, loans, supabaseEnabled, persistDemoLoans, fetchSupabaseData, pushToast]
+  );
+
+  const requestProjectReturn = useCallback(
+    async (projectId: string, notes?: string): Promise<ActionResult> => {
+      if (!user) return { ok: false, error: "Authentication required." };
+
+      if (!supabaseEnabled) {
+        const targets = loans.filter(
+          (l) =>
+            l.project_id === projectId &&
+            l.status === "Approved" &&
+            (l.user_id === user.id || user.role === "admin")
+        );
+        if (targets.length === 0) {
+          return { ok: false, error: "No active approved items to return." };
+        }
+        const now = new Date().toISOString();
+        const nextLoans = loans.map((l) =>
+          l.project_id === projectId &&
+          l.status === "Approved" &&
+          (l.user_id === user.id || user.role === "admin")
+            ? {
+                ...l,
+                status: "Return Requested" as const,
+                return_requested_at: now,
+                return_request_notes: notes?.trim() || null,
+              }
+            : l
+        );
+        persistDemoLoans(nextLoans);
+        pushToast(
+          "success",
+          `Return submitted for ${targets.length} items. Waiting for Admin inspection.`
+        );
+        return { ok: true };
+      }
+
+      const supabase = createSupabaseBrowserClient();
+      const { error } = await supabase.rpc("request_project_return", {
+        p_project_id: projectId,
+        p_notes: notes?.trim() || null,
+      });
+      if (error) return { ok: false, error: error.message };
+      await fetchSupabaseData();
+      pushToast(
+        "success",
+        "Project equipment return submitted! Waiting for Admin inspection."
+      );
       return { ok: true };
     },
     [user, loans, supabaseEnabled, persistDemoLoans, fetchSupabaseData, pushToast]
@@ -776,11 +1197,13 @@ export function InventoryProvider({ children }: { children: React.ReactNode }) {
 
       if (!supabaseEnabled) {
         const loan = loans.find((l) => l.id === input.loan_id);
-        if (!loan) return { ok: false, error: "Checkout record not found." };
+        if (
+          !loan ||
+          (loan.status !== "Approved" && loan.status !== "Return Requested")
+        ) {
+          return { ok: false, error: "Active checkout record not found." };
+        }
         const now = new Date().toISOString();
-        const nextStatus: EquipmentStatus = input.mark_maintenance
-          ? "Maintenance"
-          : "Available";
 
         const nextLoans = loans.map((l) =>
           l.id === input.loan_id
@@ -796,24 +1219,29 @@ export function InventoryProvider({ children }: { children: React.ReactNode }) {
             : l
         );
 
-        const nextEq = equipment.map((e) =>
+        const updatedEq = equipment.map((e) =>
           e.id === loan.equipment_id
             ? {
                 ...e,
-                status: nextStatus,
                 condition: input.condition,
+                status: input.mark_maintenance
+                  ? ("Maintenance" as const)
+                  : ("Available" as const),
                 current_user_id: null,
                 current_user_name: null,
                 updated_at: now,
               }
             : e
         );
+        const nextEq = input.mark_maintenance
+          ? updatedEq
+          : syncDemoEquipmentWithLoans(updatedEq, nextLoans);
 
         persistDemoLoans(nextLoans);
         persistDemoEquipment(nextEq);
         pushToast(
           "success",
-          `${loan.equipment_name} return confirmed (${nextStatus}).`
+          `${loan.equipment_name} return approved (${input.mark_maintenance ? "Maintenance" : "Available"}).`
         );
         return { ok: true };
       }
@@ -827,7 +1255,7 @@ export function InventoryProvider({ children }: { children: React.ReactNode }) {
       });
       if (error) return { ok: false, error: error.message };
       await fetchSupabaseData();
-      pushToast("success", "Equipment return confirmed.");
+      pushToast("success", "Equipment return approved and inventory updated.");
       return { ok: true };
     },
     [
@@ -1207,6 +1635,7 @@ export function InventoryProvider({ children }: { children: React.ReactNode }) {
       loading,
       user,
       equipment,
+      projects,
       loans,
       toasts,
       dismissToast,
@@ -1217,9 +1646,14 @@ export function InventoryProvider({ children }: { children: React.ReactNode }) {
       switchDemoAccount,
       resetDemoData,
       refreshData,
+      submitProject,
       requestLoan,
       approveLoan,
       rejectLoan,
+      approveProjectAll,
+      rejectProjectAll,
+      requestReturn,
+      requestProjectReturn,
       confirmReturn,
       uploadEquipmentImage,
       addEquipment,
@@ -1232,6 +1666,7 @@ export function InventoryProvider({ children }: { children: React.ReactNode }) {
       loading,
       user,
       equipment,
+      projects,
       loans,
       toasts,
       dismissToast,
@@ -1242,9 +1677,14 @@ export function InventoryProvider({ children }: { children: React.ReactNode }) {
       switchDemoAccount,
       resetDemoData,
       refreshData,
+      submitProject,
       requestLoan,
       approveLoan,
       rejectLoan,
+      approveProjectAll,
+      rejectProjectAll,
+      requestReturn,
+      requestProjectReturn,
       confirmReturn,
       uploadEquipmentImage,
       addEquipment,

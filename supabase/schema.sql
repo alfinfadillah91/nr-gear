@@ -21,8 +21,10 @@ do $$ begin
 exception when duplicate_object then null; end $$;
 
 do $$ begin
-  create type public.loan_status as enum ('Pending Approval', 'Approved', 'Rejected', 'Returned');
+  create type public.loan_status as enum ('Pending Approval', 'Approved', 'Return Requested', 'Rejected', 'Returned');
 exception when duplicate_object then null; end $$;
+
+alter type public.loan_status add value if not exists 'Return Requested';
 
 -- 2. Profiles Table (Linked to Supabase auth.users)
 create table if not exists public.profiles (
@@ -65,9 +67,27 @@ create unique index if not exists idx_equipment_serial_number_unique
   on public.equipment(upper(serial_number))
   where serial_number is not null and btrim(serial_number) <> '';
 
--- 4. Loans Table (Requests, Active Usage, and Audit History Log)
+-- 4. Projects Table (Project-first multi-equipment requests)
+create table if not exists public.projects (
+  id uuid primary key default gen_random_uuid(),
+  title text not null,
+  description text not null,
+  user_id uuid not null references public.profiles(id) on delete cascade,
+  used_by_name text not null,
+  requested_by_name text not null,
+  requester_department text not null default 'Newsroom',
+  start_date date not null,
+  end_date date not null,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  constraint valid_project_date_range check (end_date >= start_date)
+);
+
+-- 5. Loans Table (Requests, Active Usage, Early Returns, and Audit History Log)
 create table if not exists public.loans (
   id uuid primary key default gen_random_uuid(),
+  project_id uuid references public.projects(id) on delete cascade,
+  project_title text not null default '',
   equipment_id uuid not null references public.equipment(id) on delete cascade,
   user_id uuid not null references public.profiles(id) on delete cascade,
   used_by_name text not null,
@@ -81,6 +101,8 @@ create table if not exists public.loans (
   reviewed_by_name text,
   reviewed_at timestamptz,
   rejection_reason text,
+  return_requested_at timestamptz,
+  return_request_notes text,
   returned_at timestamptz,
   return_condition public.equipment_condition,
   return_notes text,
@@ -91,11 +113,15 @@ create table if not exists public.loans (
 -- Indexes for fast search and filtering
 create index if not exists idx_equipment_category on public.equipment(category);
 create index if not exists idx_equipment_status on public.equipment(status);
+create index if not exists idx_projects_user_id on public.projects(user_id);
+create index if not exists idx_projects_dates on public.projects(start_date, end_date);
+create index if not exists idx_loans_project_id on public.loans(project_id);
+create index if not exists idx_loans_dates on public.loans(start_date, end_date);
 create index if not exists idx_loans_equipment_id on public.loans(equipment_id);
 create index if not exists idx_loans_user_id on public.loans(user_id);
 create index if not exists idx_loans_status on public.loans(status);
 
--- 5. Helper Functions & Triggers
+-- 6. Helper Functions & Triggers
 create or replace function public.handle_updated_at()
 returns trigger language plpgsql as $$
 begin
@@ -112,6 +138,11 @@ for each row execute function public.handle_updated_at();
 drop trigger if exists trg_equipment_updated_at on public.equipment;
 create trigger trg_equipment_updated_at
 before update on public.equipment
+for each row execute function public.handle_updated_at();
+
+drop trigger if exists trg_projects_updated_at on public.projects;
+create trigger trg_projects_updated_at
+before update on public.projects
 for each row execute function public.handle_updated_at();
 
 -- Auto-create profile when a new employee signs up via Supabase Auth (restricted to @rgei.com)
@@ -149,7 +180,43 @@ returns boolean language sql security definer stable set search_path = public as
   );
 $$;
 
--- 6. Atomic RPC Functions for Admin Approval & Return Confirmation
+-- Helper: Sync equipment status based on active approved/return-requested loans
+create or replace function public.sync_equipment_live_status(p_equipment_id uuid)
+returns void language plpgsql security definer set search_path = public as $$
+declare
+  v_equip public.equipment%rowtype;
+  v_active public.loans%rowtype;
+begin
+  select * into v_equip from public.equipment where id = p_equipment_id for update;
+  if not found or v_equip.status = 'Maintenance' then
+    return;
+  end if;
+
+  select * into v_active
+  from public.loans
+  where equipment_id = p_equipment_id
+    and status in ('Approved', 'Return Requested')
+    and start_date <= current_date
+  order by start_date asc
+  limit 1;
+
+  if found then
+    update public.equipment
+    set status = 'In Use',
+        current_user_id = v_active.user_id,
+        current_user_name = v_active.used_by_name
+    where id = p_equipment_id;
+  else
+    update public.equipment
+    set status = 'Available',
+        current_user_id = null,
+        current_user_name = null
+    where id = p_equipment_id;
+  end if;
+end;
+$$;
+
+-- 7. Atomic RPC Functions for Admin Approval, Partial Project Approval & Early Return Verification
 
 create or replace function public.approve_loan(p_loan_id uuid)
 returns json language plpgsql security definer set search_path = public as $$
@@ -157,6 +224,7 @@ declare
   v_loan public.loans%rowtype;
   v_equip public.equipment%rowtype;
   v_admin_name text;
+  v_conflict public.loans%rowtype;
 begin
   if not public.is_admin() then
     raise exception 'Only Admins can approve equipment requests.';
@@ -172,8 +240,22 @@ begin
   end if;
 
   select * into v_equip from public.equipment where id = v_loan.equipment_id for update;
-  if v_equip.status <> 'Available' then
-    raise exception 'Equipment is currently not available (status: %).', v_equip.status;
+  if v_equip.status = 'Maintenance' then
+    raise exception 'Equipment is currently in Maintenance and cannot be approved.';
+  end if;
+
+  select * into v_conflict
+  from public.loans
+  where equipment_id = v_loan.equipment_id
+    and id <> v_loan.id
+    and status in ('Approved', 'Return Requested')
+    and start_date <= v_loan.end_date
+    and end_date >= v_loan.start_date
+  limit 1;
+
+  if found then
+    raise exception 'Date conflict: already booked by % (% to %).',
+      v_conflict.used_by_name, v_conflict.start_date, v_conflict.end_date;
   end if;
 
   update public.loans
@@ -183,13 +265,36 @@ begin
       reviewed_at = now()
   where id = p_loan_id;
 
-  update public.equipment
-  set status = 'In Use',
-      current_user_id = v_loan.user_id,
-      current_user_name = v_loan.used_by_name
-  where id = v_loan.equipment_id;
+  perform public.sync_equipment_live_status(v_loan.equipment_id);
 
   return json_build_object('success', true);
+end;
+$$;
+
+create or replace function public.approve_project_all(p_project_id uuid)
+returns json language plpgsql security definer set search_path = public as $$
+declare
+  v_loan_id uuid;
+  v_count integer := 0;
+begin
+  if not public.is_admin() then
+    raise exception 'Only Admins can approve project requests.';
+  end if;
+
+  for v_loan_id in
+    select id from public.loans
+    where project_id = p_project_id and status = 'Pending Approval'
+    order by created_at asc
+  loop
+    perform public.approve_loan(v_loan_id);
+    v_count := v_count + 1;
+  end loop;
+
+  if v_count = 0 then
+    raise exception 'No pending items left in this project.';
+  end if;
+
+  return json_build_object('success', true, 'approved_count', v_count);
 end;
 $$;
 
@@ -220,6 +325,83 @@ begin
 end;
 $$;
 
+create or replace function public.reject_project_all(p_project_id uuid, p_reason text default null)
+returns json language plpgsql security definer set search_path = public as $$
+declare
+  v_admin_name text;
+  v_count integer := 0;
+begin
+  if not public.is_admin() then
+    raise exception 'Only Admins can reject project requests.';
+  end if;
+
+  select full_name into v_admin_name from public.profiles where id = auth.uid();
+
+  update public.loans
+  set status = 'Rejected',
+      reviewed_by = auth.uid(),
+      reviewed_by_name = v_admin_name,
+      reviewed_at = now(),
+      rejection_reason = coalesce(nullif(trim(p_reason), ''), 'Project request rejected by admin.')
+  where project_id = p_project_id and status = 'Pending Approval';
+
+  get diagnostics v_count = row_count;
+  if v_count = 0 then
+    raise exception 'No pending items left in this project.';
+  end if;
+
+  return json_build_object('success', true, 'rejected_count', v_count);
+end;
+$$;
+
+create or replace function public.request_return(p_loan_id uuid, p_notes text default null)
+returns json language plpgsql security definer set search_path = public as $$
+declare
+  v_loan public.loans%rowtype;
+begin
+  select * into v_loan from public.loans where id = p_loan_id for update;
+  if not found then
+    raise exception 'Checkout record not found.';
+  end if;
+  if v_loan.user_id <> auth.uid() and not public.is_admin() then
+    raise exception 'You can only return equipment from your own requests.';
+  end if;
+  if v_loan.status <> 'Approved' then
+    raise exception 'Only approved active items can be returned.';
+  end if;
+
+  update public.loans
+  set status = 'Return Requested',
+      return_requested_at = now(),
+      return_request_notes = nullif(trim(p_notes), '')
+  where id = p_loan_id;
+
+  return json_build_object('success', true);
+end;
+$$;
+
+create or replace function public.request_project_return(p_project_id uuid, p_notes text default null)
+returns json language plpgsql security definer set search_path = public as $$
+declare
+  v_count integer := 0;
+begin
+  update public.loans
+  set status = 'Return Requested',
+      return_requested_at = now(),
+      return_request_notes = nullif(trim(p_notes), '')
+  where project_id = p_project_id
+    and status = 'Approved'
+    and (user_id = auth.uid() or public.is_admin());
+
+  get diagnostics v_count = row_count;
+  if v_count = 0 then
+    raise exception 'No active approved items found to return in this project.';
+  end if;
+
+  return json_build_object('success', true, 'count', v_count);
+end;
+$$;
+
 create or replace function public.confirm_return(
   p_loan_id uuid,
   p_condition public.equipment_condition,
@@ -229,40 +411,45 @@ create or replace function public.confirm_return(
 returns json language plpgsql security definer set search_path = public as $$
 declare
   v_loan public.loans%rowtype;
-  v_next_status public.equipment_status;
 begin
   if not public.is_admin() then
     raise exception 'Only Admins can confirm equipment returns.';
   end if;
 
   select * into v_loan from public.loans where id = p_loan_id for update;
-  if not found or v_loan.status <> 'Approved' then
-    raise exception 'Active checkout record not found.';
+  if not found or v_loan.status not in ('Approved', 'Return Requested') then
+    raise exception 'Active checkout or return request record not found.';
   end if;
-
-  v_next_status := case when p_mark_maintenance then 'Maintenance'::public.equipment_status else 'Available'::public.equipment_status end;
 
   update public.loans
   set status = 'Returned',
       returned_at = now(),
       return_condition = p_condition,
-      return_notes = p_return_notes
+      return_notes = coalesce(nullif(trim(p_return_notes), ''), 'Returned and inspected by admin.')
   where id = p_loan_id;
 
-  update public.equipment
-  set status = v_next_status,
-      condition = p_condition,
-      current_user_id = null,
-      current_user_name = null
-  where id = v_loan.equipment_id;
+  if p_mark_maintenance then
+    update public.equipment
+    set status = 'Maintenance',
+        condition = p_condition,
+        current_user_id = null,
+        current_user_name = null
+    where id = v_loan.equipment_id;
+  else
+    update public.equipment
+    set condition = p_condition
+    where id = v_loan.equipment_id;
+    perform public.sync_equipment_live_status(v_loan.equipment_id);
+  end if;
 
   return json_build_object('success', true);
 end;
 $$;
 
--- 7. Row Level Security (RLS)
+-- 8. Row Level Security (RLS)
 alter table public.profiles enable row level security;
 alter table public.equipment enable row level security;
+alter table public.projects enable row level security;
 alter table public.loans enable row level security;
 
 drop policy if exists "Profiles viewable by authenticated staff" on public.profiles;
@@ -294,6 +481,20 @@ drop policy if exists "Admins can delete equipment" on public.equipment;
 create policy "Admins can delete equipment"
   on public.equipment for delete to authenticated using (public.is_admin());
 
+drop policy if exists "Projects viewable by authenticated staff" on public.projects;
+create policy "Projects viewable by authenticated staff"
+  on public.projects for select to authenticated using (true);
+
+drop policy if exists "Staff can create projects for themselves" on public.projects;
+create policy "Staff can create projects for themselves"
+  on public.projects for insert to authenticated
+  with check (auth.uid() = user_id);
+
+drop policy if exists "Owners or admins can update projects" on public.projects;
+create policy "Owners or admins can update projects"
+  on public.projects for update to authenticated
+  using (auth.uid() = user_id or public.is_admin());
+
 drop policy if exists "Loans viewable by authenticated staff" on public.loans;
 create policy "Loans viewable by authenticated staff"
   on public.loans for select to authenticated using (true);
@@ -307,9 +508,13 @@ drop policy if exists "Admins can update loans" on public.loans;
 create policy "Admins can update loans"
   on public.loans for update to authenticated using (public.is_admin());
 
--- 8. Enable Realtime for instant status badge updates across devices
+-- 9. Enable Realtime for instant status badge updates across devices
 do $$ begin
   alter publication supabase_realtime add table public.equipment;
+exception when duplicate_object then null; end $$;
+
+do $$ begin
+  alter publication supabase_realtime add table public.projects;
 exception when duplicate_object then null; end $$;
 
 do $$ begin

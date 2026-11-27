@@ -40,6 +40,7 @@ export default function HistoryLogPage() {
         if (!q) return true;
         return (
           log.equipment_name.toLowerCase().includes(q) ||
+          log.project_title.toLowerCase().includes(q) ||
           log.equipment_asset_number.toLowerCase().includes(q) ||
           log.equipment_serial.toLowerCase().includes(q) ||
           log.used_by_name.toLowerCase().includes(q) ||
@@ -62,7 +63,7 @@ export default function HistoryLogPage() {
           Usage History
         </h1>
         <p className="mt-1 text-sm text-stone-500">
-          Track everyone who has used specific gear, checkout dates, and return condition logs.
+          Track every project, who used each piece of gear, checkout dates, and return condition logs.
         </p>
       </div>
 
@@ -76,7 +77,7 @@ export default function HistoryLogPage() {
               type="search"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder="Search user, equipment, asset #, project..."
+              placeholder="Search project, user, equipment, asset #..."
               className="w-full rounded-2xl border border-stone-200/90 bg-white py-3 pl-10 pr-9 text-sm text-stone-900 shadow-2xs outline-none focus:border-[#0c1939]"
             />
             {search && (
@@ -116,6 +117,7 @@ export default function HistoryLogPage() {
                 "All",
                 "Pending Approval",
                 "Approved",
+                "Return Requested",
                 "Returned",
                 "Rejected",
               ] as const
@@ -164,6 +166,11 @@ export default function HistoryLogPage() {
                 <div className="min-w-0 flex-1">
                   <div className="flex flex-wrap items-start justify-between gap-2">
                     <div>
+                      {log.project_title && (
+                        <div className="text-[11px] font-bold uppercase tracking-wide text-[#0c1939]">
+                          {log.project_title}
+                        </div>
+                      )}
                       <h2 className="text-sm font-bold text-stone-950 sm:text-base">
                         {log.equipment_name}
                       </h2>
