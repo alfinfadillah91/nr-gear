@@ -4,6 +4,7 @@ import React, { useMemo, useState } from "react";
 import {
   AlertTriangle,
   Calendar,
+  CalendarClock,
   Camera,
   CheckCircle2,
   ChevronDown,
@@ -19,7 +20,8 @@ import { AppShell } from "@/components/AppShell";
 import { useInventory } from "@/context/InventoryContext";
 import { LoanStatusBadge } from "@/components/StatusBadges";
 import { CreateProjectSheet } from "@/components/CreateProjectSheet";
-import { groupLoansByProject } from "@/lib/availability";
+import { ChangeProjectDateSheet } from "@/components/ChangeProjectDateSheet";
+import { groupLoansByProject, type ProjectGroup } from "@/lib/availability";
 import { formatDate, formatDateTime, isOverdue } from "@/lib/format";
 import type { LoanRecord, LoanStatus } from "@/types/inventory";
 
@@ -37,6 +39,9 @@ export default function MyProjectsPage() {
     Record<string, boolean>
   >({});
   const [projectSheetOpen, setProjectSheetOpen] = useState(false);
+  const [changeDateTarget, setChangeDateTarget] = useState<ProjectGroup | null>(
+    null
+  );
   const [returnTarget, setReturnTarget] = useState<ReturnModalTarget>(null);
   const [returnNote, setReturnNote] = useState("");
   const [submittingReturn, setSubmittingReturn] = useState(false);
@@ -300,27 +305,43 @@ export default function MyProjectsPage() {
                     <div className="flex flex-wrap items-start justify-between gap-3 bg-stone-50/40 px-4 py-3 sm:px-5">
                       <div className="flex min-w-0 flex-1 items-start gap-2 rounded-xl border border-stone-200/70 bg-white px-3 py-2 text-xs text-stone-600">
                         <FileText className="mt-0.5 h-3.5 w-3.5 shrink-0 text-stone-400" />
-                        <span>{proj.description}</span>
+                        <span className="whitespace-pre-line">
+                          {proj.description}
+                        </span>
                       </div>
 
-                      {approvedItems.length > 1 && proj.project_id && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setReturnNote("");
-                            setReturnTarget({
-                              mode: "project",
-                              projectId: proj.project_id!,
-                              title: proj.title,
-                              count: approvedItems.length,
-                            });
-                          }}
-                          className="inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-[#0c1939] px-3.5 py-2 text-xs font-semibold text-white transition hover:bg-[#142654] active:scale-95"
-                        >
-                          <RotateCcw className="h-3.5 w-3.5" />
-                          Return All ({approvedItems.length})
-                        </button>
-                      )}
+                      <div className="flex flex-wrap items-center gap-2 shrink-0">
+                        {proj.project_id &&
+                          (pendingCount > 0 || approvedItems.length > 0) && (
+                            <button
+                              type="button"
+                              onClick={() => setChangeDateTarget(proj)}
+                              className="inline-flex items-center gap-1.5 rounded-xl border border-[#0c1939]/30 bg-white px-3.5 py-2 text-xs font-semibold text-[#0c1939] transition hover:bg-[#0c1939] hover:text-white active:scale-95"
+                            >
+                              <CalendarClock className="h-3.5 w-3.5" />
+                              Change Date
+                            </button>
+                          )}
+
+                        {approvedItems.length > 1 && proj.project_id && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setReturnNote("");
+                              setReturnTarget({
+                                mode: "project",
+                                projectId: proj.project_id!,
+                                title: proj.title,
+                                count: approvedItems.length,
+                              });
+                            }}
+                            className="inline-flex items-center gap-1.5 rounded-xl bg-[#0c1939] px-3.5 py-2 text-xs font-semibold text-white transition hover:bg-[#142654] active:scale-95"
+                          >
+                            <RotateCcw className="h-3.5 w-3.5" />
+                            Return All ({approvedItems.length})
+                          </button>
+                        )}
+                      </div>
                     </div>
 
                     <div className="divide-y divide-stone-100 border-t border-stone-100">
@@ -483,6 +504,11 @@ export default function MyProjectsPage() {
       <CreateProjectSheet
         open={projectSheetOpen}
         onClose={() => setProjectSheetOpen(false)}
+      />
+
+      <ChangeProjectDateSheet
+        project={changeDateTarget}
+        onClose={() => setChangeDateTarget(null)}
       />
     </AppShell>
   );

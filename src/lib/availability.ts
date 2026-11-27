@@ -19,18 +19,23 @@ export function dateRangesOverlap(
   return startA <= endB && endA >= startB;
 }
 
+export interface AvailabilityCheckOptions {
+  excludeLoanId?: string;
+  excludeProjectId?: string;
+}
+
 /**
  * Determines whether a specific equipment unit can be selected for a project
  * spanning [startDate, endDate].
  * Blocks items in Maintenance and items with overlapping Pending Approval,
- * Approved, or Return Requested bookings.
+ * Approved, or Return Requested bookings from any other project/user.
  */
 export function checkEquipmentAvailabilityForDates(
   item: EquipmentItem,
   loans: LoanRecord[],
   startDate: string,
   endDate: string,
-  excludeLoanId?: string
+  exclude?: string | AvailabilityCheckOptions
 ): EquipmentAvailabilityResult {
   if (item.status === "Maintenance") {
     return {
@@ -39,9 +44,15 @@ export function checkEquipmentAvailabilityForDates(
     };
   }
 
+  const excludeLoanId =
+    typeof exclude === "string" ? exclude : exclude?.excludeLoanId;
+  const excludeProjectId =
+    typeof exclude === "string" ? undefined : exclude?.excludeProjectId;
+
   for (const loan of loans) {
     if (loan.equipment_id !== item.id) continue;
     if (excludeLoanId && loan.id === excludeLoanId) continue;
+    if (excludeProjectId && loan.project_id === excludeProjectId) continue;
     if (
       loan.status !== "Approved" &&
       loan.status !== "Return Requested" &&

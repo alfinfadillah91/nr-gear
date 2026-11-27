@@ -352,7 +352,9 @@ export default function AdminDashboardPage() {
                             <span className="font-semibold text-stone-900">
                               Project Description:
                             </span>{" "}
-                            {proj.description}
+                            <span className="whitespace-pre-line">
+                              {proj.description}
+                            </span>
                             <div className="mt-1 text-[11px] text-stone-400">
                               Submitted {formatDateTime(proj.created_at)}
                             </div>

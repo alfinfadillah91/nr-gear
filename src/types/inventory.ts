@@ -130,6 +130,14 @@ export interface CreateProjectInput {
   equipment_ids: string[];
 }
 
+export interface ChangeProjectDatesInput {
+  project_id: string;
+  start_date: string;
+  end_date: string;
+  equipment_ids: string[];
+  reason?: string;
+}
+
 export interface CreateLoanInput {
   equipment_id: string;
   used_by_name: string;

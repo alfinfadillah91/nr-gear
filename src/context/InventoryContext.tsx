@@ -9,6 +9,7 @@ import React, {
   useState,
 } from "react";
 import type {
+  ChangeProjectDatesInput,
   ConfirmReturnInput,
   CreateEquipmentInput,
   CreateLoanInput,
@@ -75,6 +76,9 @@ interface InventoryContextValue {
   resetDemoData: () => void;
   refreshData: () => Promise<void>;
   submitProject: (input: CreateProjectInput) => Promise<ActionResult>;
+  changeProjectDates: (
+    input: ChangeProjectDatesInput
+  ) => Promise<ActionResult>;
   requestLoan: (input: CreateLoanInput) => Promise<ActionResult>;
   approveLoan: (loanId: string) => Promise<ActionResult>;
   rejectLoan: (loanId: string, reason?: string) => Promise<ActionResult>;
@@ -1189,6 +1193,179 @@ export function InventoryProvider({ children }: { children: React.ReactNode }) {
     [user, loans, supabaseEnabled, persistDemoLoans, fetchSupabaseData, pushToast]
   );
 
+  const changeProjectDates = useCallback(
+    async (input: ChangeProjectDatesInput): Promise<ActionResult> => {
+      if (!user) return { ok: false, error: "Please sign in first." };
+      if (!input.start_date || !input.end_date || input.end_date < input.start_date) {
+        return { ok: false, error: "End date must be on or after start date." };
+      }
+
+      const uniqueIds = Array.from(new Set(input.equipment_ids));
+      if (uniqueIds.length === 0) {
+        return {
+          ok: false,
+          error: "Please select at least one available equipment item for the new dates.",
+        };
+      }
+
+      const eqMap = new Map(equipment.map((e) => [e.id, e]));
+      for (const eqId of uniqueIds) {
+        const item = eqMap.get(eqId);
+        if (!item) {
+          return { ok: false, error: "One of the selected items was not found." };
+        }
+        const avail = checkEquipmentAvailabilityForDates(
+          item,
+          loans,
+          input.start_date,
+          input.end_date,
+          { excludeProjectId: input.project_id }
+        );
+        if (!avail.available) {
+          return {
+            ok: false,
+            error: `${item.name} is unavailable on the new dates (${avail.reason}).`,
+          };
+        }
+      }
+
+      if (!supabaseEnabled) {
+        const proj = projects.find((p) => p.id === input.project_id);
+        if (!proj) return { ok: false, error: "Project not found." };
+        if (proj.user_id !== user.id && user.role !== "admin") {
+          return { ok: false, error: "You can only change dates on your own projects." };
+        }
+
+        const now = new Date().toISOString();
+        const reasonTrim = input.reason?.trim() || "";
+        const rescheduleTag = `[Date Changed: ${proj.start_date} – ${proj.end_date} -> ${input.start_date} – ${input.end_date}${reasonTrim ? ` · ${reasonTrim}` : ""}]`;
+        const nextDesc = `${proj.description.trim()}\n${rescheduleTag}`;
+
+        const nextProjects = projects.map((p) =>
+          p.id === input.project_id
+            ? {
+                ...p,
+                start_date: input.start_date,
+                end_date: input.end_date,
+                description: nextDesc,
+              }
+            : p
+        );
+
+        const selectedSet = new Set(uniqueIds);
+        const existingActiveEqIds = new Set<string>();
+        let removedCount = 0;
+
+        const updatedLoans: LoanRecord[] = loans.map((l) => {
+          if (
+            l.project_id === input.project_id &&
+            (l.status === "Pending Approval" || l.status === "Approved")
+          ) {
+            if (selectedSet.has(l.equipment_id)) {
+              existingActiveEqIds.add(l.equipment_id);
+              return {
+                ...l,
+                start_date: input.start_date,
+                end_date: input.end_date,
+                project_notes: nextDesc,
+                status: "Pending Approval" as const,
+                reviewed_by: null,
+                reviewed_by_name: null,
+                reviewed_at: null,
+                rejection_reason: null,
+              };
+            }
+            removedCount += 1;
+            return {
+              ...l,
+              status: "Rejected" as const,
+              rejection_reason: `Removed during date change to ${input.start_date} – ${input.end_date} (unavailable or deselected).`,
+            };
+          }
+          return l;
+        });
+
+        const addedLoans: LoanRecord[] = [];
+        uniqueIds.forEach((eqId, idx) => {
+          if (existingActiveEqIds.has(eqId)) return;
+          const item = eqMap.get(eqId);
+          if (!item) return;
+          addedLoans.push({
+            id: `loan-${Date.now()}-${idx}`,
+            project_id: proj.id,
+            project_title: proj.title,
+            equipment_id: item.id,
+            equipment_name: item.name,
+            equipment_asset_number: item.asset_number,
+            equipment_serial: item.serial_number,
+            equipment_category: item.category,
+            equipment_image: item.image_url,
+            user_id: proj.user_id,
+            used_by_name: proj.used_by_name,
+            requested_by_name: proj.requested_by_name,
+            requester_department: proj.requester_department,
+            start_date: input.start_date,
+            end_date: input.end_date,
+            project_notes: nextDesc,
+            status: "Pending Approval",
+            reviewed_by: null,
+            reviewed_by_name: null,
+            reviewed_at: null,
+            rejection_reason: null,
+            return_requested_at: null,
+            return_request_notes: null,
+            returned_at: null,
+            return_condition: null,
+            return_notes: null,
+            created_at: now,
+          });
+        });
+
+        const nextLoans = [...addedLoans, ...updatedLoans];
+        const nextEq = syncDemoEquipmentWithLoans(equipment, nextLoans);
+
+        persistDemoProjects(nextProjects);
+        persistDemoLoans(nextLoans);
+        persistDemoEquipment(nextEq);
+
+        pushToast(
+          "success",
+          `Date change submitted for "${proj.title}" (${uniqueIds.length} item${uniqueIds.length > 1 ? "s" : ""}${removedCount > 0 ? `, ${removedCount} removed` : ""}). Sent to Admin for approval.`
+        );
+        return { ok: true };
+      }
+
+      const supabase = createSupabaseBrowserClient();
+      const { error } = await supabase.rpc("change_project_dates", {
+        p_project_id: input.project_id,
+        p_start_date: input.start_date,
+        p_end_date: input.end_date,
+        p_equipment_ids: uniqueIds,
+        p_reason: input.reason?.trim() || null,
+      });
+
+      if (error) return { ok: false, error: error.message };
+      await fetchSupabaseData();
+      pushToast(
+        "success",
+        "Project date change submitted! Waiting for Admin approval."
+      );
+      return { ok: true };
+    },
+    [
+      user,
+      equipment,
+      projects,
+      loans,
+      supabaseEnabled,
+      persistDemoProjects,
+      persistDemoLoans,
+      persistDemoEquipment,
+      fetchSupabaseData,
+      pushToast,
+    ]
+  );
+
   const confirmReturn = useCallback(
     async (input: ConfirmReturnInput): Promise<ActionResult> => {
       if (!user || user.role !== "admin") {
@@ -1647,6 +1824,7 @@ export function InventoryProvider({ children }: { children: React.ReactNode }) {
       resetDemoData,
       refreshData,
       submitProject,
+      changeProjectDates,
       requestLoan,
       approveLoan,
       rejectLoan,
@@ -1678,6 +1856,7 @@ export function InventoryProvider({ children }: { children: React.ReactNode }) {
       resetDemoData,
       refreshData,
       submitProject,
+      changeProjectDates,
       requestLoan,
       approveLoan,
       rejectLoan,
