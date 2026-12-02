@@ -1,8 +1,10 @@
 import type { Metadata, Viewport } from "next";
+import Script from "next/script";
 import { Plus_Jakarta_Sans, JetBrains_Mono } from "next/font/google";
 import "./globals.css";
 import { InventoryProvider } from "@/context/InventoryContext";
 import { PwaServiceWorkerRegistrar } from "@/components/PwaManager";
+import { RESIZE_OBSERVER_GUARD_SCRIPT } from "@/lib/resize-observer-guard";
 
 const jakartaSans = Plus_Jakarta_Sans({
   variable: "--font-jakarta",
@@ -70,9 +72,16 @@ export default function RootLayout({
   return (
     <html
       lang="en"
+      data-scroll-behavior="smooth"
       className={`${jakartaSans.variable} ${jetbrainsMono.variable} h-full antialiased`}
     >
       <body className="min-h-full bg-[#F7F7F5] text-[#141413] selection:bg-[#0c1939] selection:text-white">
+        <Script
+          id="resize-observer-guard"
+          strategy="beforeInteractive"
+        >
+          {RESIZE_OBSERVER_GUARD_SCRIPT}
+        </Script>
         <InventoryProvider>
           <PwaServiceWorkerRegistrar />
           {children}
