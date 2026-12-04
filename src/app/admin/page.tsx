@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
   Calendar,
@@ -42,7 +42,24 @@ export default function AdminDashboardPage() {
     switchDemoAccount,
   } = useInventory();
 
-  const [activeTab, setActiveTab] = useState<AdminTab>("pending");
+  const [activeTab, setActiveTab] = useState<AdminTab>(() => {
+    if (typeof window === "undefined") return "pending";
+    const tab = new URLSearchParams(window.location.search).get("tab");
+    return tab === "returns" || tab === "active" || tab === "pending"
+      ? tab
+      : "pending";
+  });
+
+  useEffect(() => {
+    const handleTabEvent = (e: Event) => {
+      const next = (e as CustomEvent<string>).detail;
+      if (next === "returns" || next === "active" || next === "pending") {
+        setActiveTab(next);
+      }
+    };
+    window.addEventListener("nr-admin-tab", handleTabEvent);
+    return () => window.removeEventListener("nr-admin-tab", handleTabEvent);
+  }, []);
   const [expandedProjectIds, setExpandedProjectIds] = useState<
     Record<string, boolean>
   >({});

@@ -715,3 +715,88 @@ drop policy if exists "Admins can delete equipment images" on storage.objects;
 create policy "Admins can delete equipment images"
   on storage.objects for delete to authenticated
   using (bucket_id = 'equipment-images' and public.is_admin());
+
+-- 10. Real-Time In-App Notifications
+create table if not exists public.notifications (
+  id uuid primary key default gen_random_uuid(),
+  recipient_id uuid not null references public.profiles(id) on delete cascade,
+  type text not null,
+  title text not null,
+  message text not null,
+  link text not null default '/',
+  project_id uuid references public.projects(id) on delete set null,
+  loan_id uuid references public.loans(id) on delete set null,
+  actor_name text,
+  is_read boolean not null default false,
+  created_at timestamptz not null default now()
+);
+
+create index if not exists idx_notifications_recipient_created
+  on public.notifications(recipient_id, created_at desc);
+
+create index if not exists idx_notifications_unread
+  on public.notifications(recipient_id)
+  where is_read = false;
+
+alter table public.notifications enable row level security;
+
+drop policy if exists "Users can view own notifications" on public.notifications;
+create policy "Users can view own notifications"
+  on public.notifications for select to authenticated
+  using (auth.uid() = recipient_id);
+
+drop policy if exists "Users can update own notifications" on public.notifications;
+create policy "Users can update own notifications"
+  on public.notifications for update to authenticated
+  using (auth.uid() = recipient_id);
+
+drop policy if exists "Users can delete own notifications" on public.notifications;
+create policy "Users can delete own notifications"
+  on public.notifications for delete to authenticated
+  using (auth.uid() = recipient_id);
+
+do $$ begin
+  alter publication supabase_realtime add table public.notifications;
+exception when duplicate_object then null; end $$;
+
+create or replace function public.notify_all_admins(
+  p_type text,
+  p_title text,
+  p_message text,
+  p_link text default '/admin',
+  p_project_id uuid default null,
+  p_loan_id uuid default null,
+  p_actor_name text default null
+)
+returns void language plpgsql security definer set search_path = public as $$
+begin
+  insert into public.notifications (
+    recipient_id, type, title, message, link, project_id, loan_id, actor_name
+  )
+  select p.id, p_type, p_title, p_message, p_link, p_project_id, p_loan_id, p_actor_name
+  from public.profiles p
+  where p.role = 'admin';
+end;
+$$;
+
+create or replace function public.handle_project_created_notification()
+returns trigger language plpgsql security definer set search_path = public as $$
+begin
+  perform public.notify_all_admins(
+    'project_submitted',
+    'New Project Request: ' || new.title,
+    format('%s submitted a project (%s – %s). Tap to review & approve.', new.used_by_name, new.start_date, new.end_date),
+    '/admin',
+    new.id,
+    null,
+    new.requested_by_name
+  );
+  return new;
+end;
+$$;
+
+drop trigger if exists trg_notify_project_created on public.projects;
+create trigger trg_notify_project_created
+after insert on public.projects
+for each row execute function public.handle_project_created_notification();
+

@@ -25,6 +25,10 @@ import { useInventory } from "@/context/InventoryContext";
 import { DEMO_ACCOUNTS } from "@/lib/demo-data";
 import { InstallPwaModal } from "./PwaManager";
 import { ChangePasswordSheet } from "./ChangePasswordSheet";
+import {
+  NotificationBellButton,
+  NotificationDrawer,
+} from "./NotificationDrawer";
 
 export function AppShell({ children }: { children: React.ReactNode }) {
   const {
@@ -43,6 +47,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const [installOpen, setInstallOpen] = useState(false);
   const [accountSheetOpen, setAccountSheetOpen] = useState(false);
   const [passwordSheetOpen, setPasswordSheetOpen] = useState(false);
+  const [notifOpen, setNotifOpen] = useState(false);
 
   useEffect(() => {
     if (!loading && !user) {
@@ -146,20 +151,23 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     <div className="flex min-h-dvh bg-[#F7F7F5] text-[#141413]">
       {/* Desktop Left Sidebar */}
       <aside className="hidden w-64 shrink-0 border-r border-stone-200/90 bg-white md:sticky md:top-0 md:flex md:h-dvh md:flex-col">
-        <div className="flex items-center gap-3 border-b border-stone-100 px-5 py-4">
-          <img
-            src="/icons/icon-192.png"
-            alt="NR Gear"
-            className="h-9 w-9 rounded-xl shadow-xs"
-          />
-          <div className="min-w-0">
-            <div className="truncate text-sm font-bold tracking-tight text-stone-900">
-              NR Gear
-            </div>
-            <div className="truncate text-[11px] font-medium text-stone-500">
-              Studio Equipment Hub
+        <div className="flex items-center justify-between gap-2 border-b border-stone-100 px-4 py-4">
+          <div className="flex min-w-0 items-center gap-3">
+            <img
+              src="/icons/icon-192.png"
+              alt="NR Gear"
+              className="h-9 w-9 shrink-0 rounded-xl shadow-xs"
+            />
+            <div className="min-w-0">
+              <div className="truncate text-sm font-bold tracking-tight text-stone-900">
+                NR Gear
+              </div>
+              <div className="truncate text-[11px] font-medium text-stone-500">
+                Studio Equipment Hub
+              </div>
             </div>
           </div>
+          <NotificationBellButton onClick={() => setNotifOpen(true)} />
         </div>
 
         <nav className="flex-1 space-y-1 px-3 py-4">
@@ -334,6 +342,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                   {isAdmin ? "To User" : "To Admin"}
                 </button>
               )}
+              <NotificationBellButton onClick={() => setNotifOpen(true)} />
               <button
                 type="button"
                 onClick={() => setInstallOpen(true)}
@@ -540,6 +549,11 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       <InstallPwaModal
         open={installOpen}
         onClose={() => setInstallOpen(false)}
+      />
+
+      <NotificationDrawer
+        open={notifOpen}
+        onClose={() => setNotifOpen(false)}
       />
 
       {/* Floating Toast Stack */}

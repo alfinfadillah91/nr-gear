@@ -177,3 +177,28 @@ export interface UpdateEquipmentInput {
   notes: string;
   image_url: string;
 }
+
+export type NotificationType =
+  | "project_submitted"
+  | "date_changed"
+  | "loan_approved"
+  | "loan_rejected"
+  | "return_requested"
+  | "return_approved"
+  | "due_reminder";
+
+export interface NotificationRecord {
+  id: string;
+  recipient_id: string;
+  type: NotificationType;
+  title: string;
+  message: string;
+  link: string;
+  project_id: string | null;
+  loan_id: string | null;
+  actor_name: string | null;
+  is_read: boolean;
+  created_at: string;
+  /** True for auto-generated return due/overdue reminders */
+  is_reminder?: boolean;
+}

@@ -18,6 +18,8 @@ import type {
   EquipmentItem,
   EquipmentStatus,
   LoanRecord,
+  NotificationRecord,
+  NotificationType,
   ProjectRecord,
   UpdateEquipmentInput,
   UserProfile,
@@ -30,6 +32,7 @@ import {
   checkEquipmentAvailabilityForDates,
   dateRangesOverlap,
 } from "@/lib/availability";
+import { buildDueReminderNotifications } from "@/lib/reminders";
 import { getTodayInputValue } from "@/lib/format";
 import {
   ALLOWED_EMAIL_DOMAIN,
@@ -63,6 +66,11 @@ interface InventoryContextValue {
   equipment: EquipmentItem[];
   projects: ProjectRecord[];
   loans: LoanRecord[];
+  notifications: NotificationRecord[];
+  unreadNotificationCount: number;
+  markNotificationRead: (notificationId: string) => Promise<void>;
+  markAllNotificationsRead: () => Promise<void>;
+  clearReadNotifications: () => Promise<void>;
   toasts: ToastMessage[];
   dismissToast: (id: string) => void;
   pushToast: (tone: ToastMessage["tone"], text: string) => void;
@@ -116,6 +124,8 @@ const STORAGE_KEYS = {
   equipment: "nr_gear_demo_equipment_v4",
   projects: "nr_gear_demo_projects_v1",
   loans: "nr_gear_demo_loans_v5",
+  notifications: "nr_gear_demo_notifications_v1",
+  readReminders: "nr_gear_read_reminders_v1",
   passwords: "nr_gear_demo_passwords_v1",
 };
 
@@ -196,6 +206,12 @@ export function InventoryProvider({ children }: { children: React.ReactNode }) {
   const [equipment, setEquipment] = useState<EquipmentItem[]>([]);
   const [projects, setProjects] = useState<ProjectRecord[]>([]);
   const [loans, setLoans] = useState<LoanRecord[]>([]);
+  const [storedNotifications, setStoredNotifications] = useState<
+    NotificationRecord[]
+  >([]);
+  const [readReminderIds, setReadReminderIds] = useState<
+    Record<string, boolean>
+  >({});
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
 
   const dismissToast = useCallback((id: string) => {
@@ -246,28 +262,132 @@ export function InventoryProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
+  const persistDemoNotifications = useCallback(
+    (next: NotificationRecord[]) => {
+      setStoredNotifications(next);
+      if (typeof window !== "undefined") {
+        try {
+          window.localStorage.setItem(
+            STORAGE_KEYS.notifications,
+            JSON.stringify(next.slice(0, 100))
+          );
+        } catch {
+          // Ignore quota exceeded
+        }
+      }
+    },
+    []
+  );
+
+  const persistReadReminders = useCallback(
+    (next: Record<string, boolean>) => {
+      setReadReminderIds(next);
+      if (typeof window !== "undefined") {
+        try {
+          window.localStorage.setItem(
+            STORAGE_KEYS.readReminders,
+            JSON.stringify(next)
+          );
+        } catch {
+          // Ignore quota exceeded
+        }
+      }
+    },
+    []
+  );
+
+  const pushDemoNotification = useCallback(
+    (entry: {
+      recipient_id: string;
+      type: NotificationType;
+      title: string;
+      message: string;
+      link: string;
+      project_id?: string | null;
+      loan_id?: string | null;
+      actor_name?: string | null;
+    }) => {
+      if (supabaseEnabled) return;
+      const record: NotificationRecord = {
+        id: `notif-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        recipient_id: entry.recipient_id,
+        type: entry.type,
+        title: entry.title,
+        message: entry.message,
+        link: entry.link,
+        project_id: entry.project_id ?? null,
+        loan_id: entry.loan_id ?? null,
+        actor_name: entry.actor_name ?? null,
+        is_read: false,
+        created_at: new Date().toISOString(),
+      };
+      setStoredNotifications((prev) => {
+        const next = [record, ...prev].slice(0, 100);
+        if (typeof window !== "undefined") {
+          try {
+            window.localStorage.setItem(
+              STORAGE_KEYS.notifications,
+              JSON.stringify(next)
+            );
+          } catch {
+            // Ignore
+          }
+        }
+        return next;
+      });
+    },
+    [supabaseEnabled]
+  );
+
+  const notifyDemoAdmins = useCallback(
+    (entry: {
+      type: NotificationType;
+      title: string;
+      message: string;
+      link: string;
+      project_id?: string | null;
+      loan_id?: string | null;
+      actor_name?: string | null;
+    }) => {
+      const admins = DEMO_ACCOUNTS.filter((a) => a.role === "admin");
+      admins.forEach((adm) =>
+        pushDemoNotification({ ...entry, recipient_id: adm.id })
+      );
+    },
+    [pushDemoNotification]
+  );
+
   const fetchSupabaseData = useCallback(async () => {
     if (!supabaseEnabled) return;
     const supabase = createSupabaseBrowserClient();
 
-    const [{ data: eqRows }, { data: projectRows }, { data: loanRows }] =
-      await Promise.all([
-        supabase
-          .from("equipment")
-          .select("*")
-          .order("category", { ascending: true })
-          .order("name", { ascending: true }),
-        supabase
-          .from("projects")
-          .select("*")
-          .order("created_at", { ascending: false }),
-        supabase
-          .from("loans")
-          .select(
-            "*, equipment:equipment_id (name, asset_number, serial_number, category, image_url)"
-          )
-          .order("created_at", { ascending: false }),
-      ]);
+    const [
+      { data: eqRows },
+      { data: projectRows },
+      { data: loanRows },
+      notifRes,
+    ] = await Promise.all([
+      supabase
+        .from("equipment")
+        .select("*")
+        .order("category", { ascending: true })
+        .order("name", { ascending: true }),
+      supabase
+        .from("projects")
+        .select("*")
+        .order("created_at", { ascending: false }),
+      supabase
+        .from("loans")
+        .select(
+          "*, equipment:equipment_id (name, asset_number, serial_number, category, image_url)"
+        )
+        .order("created_at", { ascending: false }),
+      supabase
+        .from("notifications")
+        .select("*")
+        .order("created_at", { ascending: false })
+        .limit(60),
+    ]);
 
     if (eqRows) {
       setEquipment(
@@ -323,12 +443,29 @@ export function InventoryProvider({ children }: { children: React.ReactNode }) {
         }))
       );
     }
+
+    if (!notifRes.error && notifRes.data) {
+      setStoredNotifications(notifRes.data as NotificationRecord[]);
+    }
   }, [supabaseEnabled]);
 
   useEffect(() => {
     let active = true;
 
     async function init() {
+      try {
+        const savedReadReminders = window.localStorage.getItem(
+          STORAGE_KEYS.readReminders
+        );
+        if (savedReadReminders && active) {
+          setReadReminderIds(
+            JSON.parse(savedReadReminders) as Record<string, boolean>
+          );
+        }
+      } catch {
+        // Ignore corrupted reminder state
+      }
+
       if (!supabaseEnabled) {
         try {
           const savedUser = window.localStorage.getItem(STORAGE_KEYS.user);
@@ -337,6 +474,9 @@ export function InventoryProvider({ children }: { children: React.ReactNode }) {
             STORAGE_KEYS.projects
           );
           const savedLoans = window.localStorage.getItem(STORAGE_KEYS.loans);
+          const savedNotifs = window.localStorage.getItem(
+            STORAGE_KEYS.notifications
+          );
 
           const initialEq = savedEq
             ? (JSON.parse(savedEq) as EquipmentItem[])
@@ -347,6 +487,9 @@ export function InventoryProvider({ children }: { children: React.ReactNode }) {
           const initialLoans = savedLoans
             ? (JSON.parse(savedLoans) as LoanRecord[])
             : buildInitialDemoLoans();
+          const initialNotifs = savedNotifs
+            ? (JSON.parse(savedNotifs) as NotificationRecord[])
+            : [];
 
           if (!savedEq) {
             window.localStorage.setItem(
@@ -371,6 +514,7 @@ export function InventoryProvider({ children }: { children: React.ReactNode }) {
             setEquipment(initialEq);
             setProjects(initialProjects);
             setLoans(initialLoans);
+            setStoredNotifications(initialNotifs);
             if (savedUser) {
               setUser(JSON.parse(savedUser) as UserProfile);
             }
@@ -380,6 +524,7 @@ export function InventoryProvider({ children }: { children: React.ReactNode }) {
             setEquipment(buildInitialDemoEquipment());
             setProjects([]);
             setLoans(buildInitialDemoLoans());
+            setStoredNotifications([]);
           }
         } finally {
           if (active) setLoading(false);
@@ -443,6 +588,13 @@ export function InventoryProvider({ children }: { children: React.ReactNode }) {
             fetchSupabaseData();
           }
         )
+        .on(
+          "postgres_changes",
+          { event: "*", schema: "public", table: "notifications" },
+          () => {
+            fetchSupabaseData();
+          }
+        )
         .subscribe();
 
       return () => {
@@ -455,6 +607,126 @@ export function InventoryProvider({ children }: { children: React.ReactNode }) {
       active = false;
     };
   }, [supabaseEnabled, fetchSupabaseData]);
+
+  // Combined live reminders (overdue / due today / H-1 tomorrow) + persisted notifications for the signed-in user
+  const notifications = useMemo(() => {
+    if (!user) return [];
+    const reminders = buildDueReminderNotifications(
+      user,
+      loans,
+      readReminderIds
+    );
+    const mine = storedNotifications
+      .filter((n) => n.recipient_id === user.id)
+      .sort(
+        (a, b) =>
+          new Date(b.created_at).getTime() - new Date(a.created_at).getTime()
+      );
+    // Unread reminders float to top, followed by chronological notifications & read reminders
+    const unreadReminders = reminders.filter((r) => !r.is_read);
+    const readReminders = reminders.filter((r) => r.is_read);
+    return [...unreadReminders, ...mine, ...readReminders];
+  }, [user, loans, storedNotifications, readReminderIds]);
+
+  const unreadNotificationCount = useMemo(
+    () => notifications.filter((n) => !n.is_read).length,
+    [notifications]
+  );
+
+  const markNotificationRead = useCallback(
+    async (notificationId: string) => {
+      if (!user) return;
+      if (notificationId.startsWith("rem-")) {
+        persistReadReminders({ ...readReminderIds, [notificationId]: true });
+        return;
+      }
+
+      if (!supabaseEnabled) {
+        persistDemoNotifications(
+          storedNotifications.map((n) =>
+            n.id === notificationId ? { ...n, is_read: true } : n
+          )
+        );
+        return;
+      }
+
+      setStoredNotifications((prev) =>
+        prev.map((n) => (n.id === notificationId ? { ...n, is_read: true } : n))
+      );
+      const supabase = createSupabaseBrowserClient();
+      await supabase
+        .from("notifications")
+        .update({ is_read: true })
+        .eq("id", notificationId)
+        .eq("recipient_id", user.id);
+    },
+    [
+      user,
+      supabaseEnabled,
+      storedNotifications,
+      readReminderIds,
+      persistDemoNotifications,
+      persistReadReminders,
+    ]
+  );
+
+  const markAllNotificationsRead = useCallback(async () => {
+    if (!user) return;
+    const reminderUpdates: Record<string, boolean> = { ...readReminderIds };
+    notifications.forEach((n) => {
+      if (n.is_reminder) reminderUpdates[n.id] = true;
+    });
+    persistReadReminders(reminderUpdates);
+
+    if (!supabaseEnabled) {
+      persistDemoNotifications(
+        storedNotifications.map((n) =>
+          n.recipient_id === user.id ? { ...n, is_read: true } : n
+        )
+      );
+      return;
+    }
+
+    setStoredNotifications((prev) =>
+      prev.map((n) => (n.recipient_id === user.id ? { ...n, is_read: true } : n))
+    );
+    const supabase = createSupabaseBrowserClient();
+    await supabase
+      .from("notifications")
+      .update({ is_read: true })
+      .eq("recipient_id", user.id)
+      .eq("is_read", false);
+  }, [
+    user,
+    notifications,
+    storedNotifications,
+    readReminderIds,
+    supabaseEnabled,
+    persistDemoNotifications,
+    persistReadReminders,
+  ]);
+
+  const clearReadNotifications = useCallback(async () => {
+    if (!user) return;
+    if (!supabaseEnabled) {
+      persistDemoNotifications(
+        storedNotifications.filter(
+          (n) => !(n.recipient_id === user.id && n.is_read)
+        )
+      );
+      return;
+    }
+
+    setStoredNotifications((prev) =>
+      prev.filter((n) => !(n.recipient_id === user.id && n.is_read))
+    );
+    const supabase = createSupabaseBrowserClient();
+    await supabase
+      .from("notifications")
+      .delete()
+      .eq("recipient_id", user.id)
+      .eq("is_read", true);
+  }, [user, storedNotifications, supabaseEnabled, persistDemoNotifications]);
 
   const refreshData = useCallback(async () => {
     if (supabaseEnabled) {
@@ -659,6 +931,8 @@ export function InventoryProvider({ children }: { children: React.ReactNode }) {
     persistDemoEquipment(eq);
     persistDemoProjects([]);
     persistDemoLoans(ln);
+    persistDemoNotifications([]);
+    persistReadReminders({});
     window.localStorage.removeItem(STORAGE_KEYS.passwords);
     pushToast("info", "Demo data reset to initial state.");
   }, [
@@ -666,6 +940,8 @@ export function InventoryProvider({ children }: { children: React.ReactNode }) {
     persistDemoEquipment,
     persistDemoProjects,
     persistDemoLoans,
+    persistDemoNotifications,
+    persistReadReminders,
     pushToast,
   ]);
 
@@ -772,6 +1048,14 @@ export function InventoryProvider({ children }: { children: React.ReactNode }) {
         }));
         persistDemoProjects([newProject, ...projects]);
         persistDemoLoans([...newLoans, ...loans]);
+        notifyDemoAdmins({
+          type: "project_submitted",
+          title: `New Project Request: ${cleanTitle}`,
+          message: `${cleanUsedBy} submitted a project (${input.start_date} – ${input.end_date}) with ${selectedItems.length} item(s).`,
+          link: "/admin",
+          project_id: projectId,
+          actor_name: user.full_name,
+        });
         pushToast(
           "success",
           `Project "${cleanTitle}" (${selectedItems.length} items) submitted for approval.`
@@ -841,6 +1125,7 @@ export function InventoryProvider({ children }: { children: React.ReactNode }) {
       supabaseEnabled,
       persistDemoProjects,
       persistDemoLoans,
+      notifyDemoAdmins,
       fetchSupabaseData,
       pushToast,
     ]
@@ -911,6 +1196,16 @@ export function InventoryProvider({ children }: { children: React.ReactNode }) {
         const nextEq = syncDemoEquipmentWithLoans(equipment, nextLoans);
         persistDemoLoans(nextLoans);
         persistDemoEquipment(nextEq);
+        pushDemoNotification({
+          recipient_id: loan.user_id,
+          type: "loan_approved",
+          title: `Equipment Approved: ${equip.name}`,
+          message: `${user.full_name} approved ${equip.name} for "${loan.project_title || "your project"}" (${loan.start_date} – ${loan.end_date}).`,
+          link: "/pemakaian",
+          project_id: loan.project_id,
+          loan_id: loan.id,
+          actor_name: user.full_name,
+        });
         pushToast("success", `Approved: ${equip.name} for ${loan.used_by_name}.`);
         return { ok: true };
       }
@@ -931,6 +1226,7 @@ export function InventoryProvider({ children }: { children: React.ReactNode }) {
       supabaseEnabled,
       persistDemoLoans,
       persistDemoEquipment,
+      pushDemoNotification,
       fetchSupabaseData,
       pushToast,
     ]
@@ -943,6 +1239,9 @@ export function InventoryProvider({ children }: { children: React.ReactNode }) {
       }
 
       if (!supabaseEnabled) {
+        const target = loans.find((l) => l.id === loanId);
+        const finalReason =
+          reason?.trim() || "Schedule conflict or gear reserved for studio.";
         const now = new Date().toISOString();
         const nextLoans = loans.map((l) =>
           l.id === loanId
@@ -952,12 +1251,23 @@ export function InventoryProvider({ children }: { children: React.ReactNode }) {
                 reviewed_by: user.id,
                 reviewed_by_name: user.full_name,
                 reviewed_at: now,
-                rejection_reason:
-                  reason?.trim() || "Schedule conflict or gear reserved for studio.",
+                rejection_reason: finalReason,
               }
             : l
         );
         persistDemoLoans(nextLoans);
+        if (target) {
+          pushDemoNotification({
+            recipient_id: target.user_id,
+            type: "loan_rejected",
+            title: `Equipment Rejected: ${target.equipment_name}`,
+            message: `${user.full_name} rejected ${target.equipment_name} for "${target.project_title || "your project"}". Reason: ${finalReason}`,
+            link: "/pemakaian",
+            project_id: target.project_id,
+            loan_id: target.id,
+            actor_name: user.full_name,
+          });
+        }
         pushToast("info", "Item request rejected.");
         return { ok: true };
       }
@@ -972,7 +1282,15 @@ export function InventoryProvider({ children }: { children: React.ReactNode }) {
       pushToast("info", "Item request rejected.");
       return { ok: true };
     },
-    [user, loans, supabaseEnabled, persistDemoLoans, fetchSupabaseData, pushToast]
+    [
+      user,
+      loans,
+      supabaseEnabled,
+      persistDemoLoans,
+      pushDemoNotification,
+      fetchSupabaseData,
+      pushToast,
+    ]
   );
 
   const approveProjectAll = useCallback(
@@ -1031,6 +1349,16 @@ export function InventoryProvider({ children }: { children: React.ReactNode }) {
         const nextEq = syncDemoEquipmentWithLoans(equipment, nextLoans);
         persistDemoLoans(nextLoans);
         persistDemoEquipment(nextEq);
+        const first = pendingItems[0];
+        pushDemoNotification({
+          recipient_id: first.user_id,
+          type: "loan_approved",
+          title: `Project Approved: ${first.project_title || "Project"}`,
+          message: `${user.full_name} approved all ${pendingItems.length} item(s) for "${first.project_title || "your project"}" (${first.start_date} – ${first.end_date}).`,
+          link: "/pemakaian",
+          project_id: projectId,
+          actor_name: user.full_name,
+        });
         pushToast(
           "success",
           `Approved all ${pendingItems.length} pending items in project.`
@@ -1054,6 +1382,7 @@ export function InventoryProvider({ children }: { children: React.ReactNode }) {
       supabaseEnabled,
       persistDemoLoans,
       persistDemoEquipment,
+      pushDemoNotification,
       fetchSupabaseData,
       pushToast,
     ]
@@ -1066,6 +1395,11 @@ export function InventoryProvider({ children }: { children: React.ReactNode }) {
       }
 
       if (!supabaseEnabled) {
+        const pendingItems = loans.filter(
+          (l) => l.project_id === projectId && l.status === "Pending Approval"
+        );
+        const finalReason =
+          reason?.trim() || "Project request rejected by admin.";
         const now = new Date().toISOString();
         const nextLoans = loans.map((l) =>
           l.project_id === projectId && l.status === "Pending Approval"
@@ -1075,12 +1409,23 @@ export function InventoryProvider({ children }: { children: React.ReactNode }) {
                 reviewed_by: user.id,
                 reviewed_by_name: user.full_name,
                 reviewed_at: now,
-                rejection_reason:
-                  reason?.trim() || "Project request rejected by admin.",
+                rejection_reason: finalReason,
               }
             : l
         );
         persistDemoLoans(nextLoans);
+        if (pendingItems.length > 0) {
+          const first = pendingItems[0];
+          pushDemoNotification({
+            recipient_id: first.user_id,
+            type: "loan_rejected",
+            title: `Project Rejected: ${first.project_title || "Project"}`,
+            message: `${user.full_name} rejected ${pendingItems.length} item(s) in "${first.project_title || "your project"}". Reason: ${finalReason}`,
+            link: "/pemakaian",
+            project_id: projectId,
+            actor_name: user.full_name,
+          });
+        }
         pushToast("info", "All pending items in project rejected.");
         return { ok: true };
       }
@@ -1095,7 +1440,15 @@ export function InventoryProvider({ children }: { children: React.ReactNode }) {
       pushToast("info", "All pending items in project rejected.");
       return { ok: true };
     },
-    [user, loans, supabaseEnabled, persistDemoLoans, fetchSupabaseData, pushToast]
+    [
+      user,
+      loans,
+      supabaseEnabled,
+      persistDemoLoans,
+      pushDemoNotification,
+      fetchSupabaseData,
+      pushToast,
+    ]
   );
 
   const requestReturn = useCallback(
@@ -1122,6 +1475,15 @@ export function InventoryProvider({ children }: { children: React.ReactNode }) {
             : l
         );
         persistDemoLoans(nextLoans);
+        notifyDemoAdmins({
+          type: "return_requested",
+          title: `Return Inspection Needed: ${loan.equipment_name}`,
+          message: `${loan.used_by_name} submitted return of ${loan.equipment_name} (${loan.project_title || "Project"}). Please inspect condition.`,
+          link: "/admin?tab=returns",
+          project_id: loan.project_id,
+          loan_id: loan.id,
+          actor_name: user.full_name,
+        });
         pushToast(
           "success",
           `Return submitted for ${loan.equipment_name}. Waiting for Admin inspection.`
@@ -1139,7 +1501,15 @@ export function InventoryProvider({ children }: { children: React.ReactNode }) {
       pushToast("success", "Return submitted! Waiting for Admin inspection.");
       return { ok: true };
     },
-    [user, loans, supabaseEnabled, persistDemoLoans, fetchSupabaseData, pushToast]
+    [
+      user,
+      loans,
+      supabaseEnabled,
+      persistDemoLoans,
+      notifyDemoAdmins,
+      fetchSupabaseData,
+      pushToast,
+    ]
   );
 
   const requestProjectReturn = useCallback(
@@ -1170,6 +1540,15 @@ export function InventoryProvider({ children }: { children: React.ReactNode }) {
             : l
         );
         persistDemoLoans(nextLoans);
+        const first = targets[0];
+        notifyDemoAdmins({
+          type: "return_requested",
+          title: `Return Inspection Needed: ${first.project_title || "Project"}`,
+          message: `${first.used_by_name} submitted return for ${targets.length} item(s). Please inspect completeness & condition.`,
+          link: "/admin?tab=returns",
+          project_id: projectId,
+          actor_name: user.full_name,
+        });
         pushToast(
           "success",
           `Return submitted for ${targets.length} items. Waiting for Admin inspection.`
@@ -1190,7 +1569,15 @@ export function InventoryProvider({ children }: { children: React.ReactNode }) {
       );
       return { ok: true };
     },
-    [user, loans, supabaseEnabled, persistDemoLoans, fetchSupabaseData, pushToast]
+    [
+      user,
+      loans,
+      supabaseEnabled,
+      persistDemoLoans,
+      notifyDemoAdmins,
+      fetchSupabaseData,
+      pushToast,
+    ]
   );
 
   const changeProjectDates = useCallback(
@@ -1328,6 +1715,15 @@ export function InventoryProvider({ children }: { children: React.ReactNode }) {
         persistDemoLoans(nextLoans);
         persistDemoEquipment(nextEq);
 
+        notifyDemoAdmins({
+          type: "date_changed",
+          title: `Schedule Change: ${proj.title}`,
+          message: `${proj.used_by_name} rescheduled "${proj.title}" to ${input.start_date} – ${input.end_date} (${uniqueIds.length} item(s)). Needs re-approval.`,
+          link: "/admin",
+          project_id: proj.id,
+          actor_name: user.full_name,
+        });
+
         pushToast(
           "success",
           `Date change submitted for "${proj.title}" (${uniqueIds.length} item${uniqueIds.length > 1 ? "s" : ""}${removedCount > 0 ? `, ${removedCount} removed` : ""}). Sent to Admin for approval.`
@@ -1361,6 +1757,7 @@ export function InventoryProvider({ children }: { children: React.ReactNode }) {
       persistDemoProjects,
       persistDemoLoans,
       persistDemoEquipment,
+      notifyDemoAdmins,
       fetchSupabaseData,
       pushToast,
     ]
@@ -1416,6 +1813,16 @@ export function InventoryProvider({ children }: { children: React.ReactNode }) {
 
         persistDemoLoans(nextLoans);
         persistDemoEquipment(nextEq);
+        pushDemoNotification({
+          recipient_id: loan.user_id,
+          type: "return_approved",
+          title: `Return Verified: ${loan.equipment_name}`,
+          message: `${user.full_name} inspected & approved return of ${loan.equipment_name} (Condition: ${input.condition}).`,
+          link: "/pemakaian",
+          project_id: loan.project_id,
+          loan_id: loan.id,
+          actor_name: user.full_name,
+        });
         pushToast(
           "success",
           `${loan.equipment_name} return approved (${input.mark_maintenance ? "Maintenance" : "Available"}).`
@@ -1442,6 +1849,7 @@ export function InventoryProvider({ children }: { children: React.ReactNode }) {
       supabaseEnabled,
       persistDemoLoans,
       persistDemoEquipment,
+      pushDemoNotification,
       fetchSupabaseData,
       pushToast,
     ]
@@ -1814,6 +2222,11 @@ export function InventoryProvider({ children }: { children: React.ReactNode }) {
       equipment,
       projects,
       loans,
+      notifications,
+      unreadNotificationCount,
+      markNotificationRead,
+      markAllNotificationsRead,
+      clearReadNotifications,
       toasts,
       dismissToast,
       pushToast,
@@ -1846,6 +2259,11 @@ export function InventoryProvider({ children }: { children: React.ReactNode }) {
       equipment,
       projects,
       loans,
+      notifications,
+      unreadNotificationCount,
+      markNotificationRead,
+      markAllNotificationsRead,
+      clearReadNotifications,
       toasts,
       dismissToast,
       pushToast,
